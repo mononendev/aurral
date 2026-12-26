@@ -31,6 +31,10 @@ MAX_FRAMES_IN_MEMORY = 60_000_000
 MAX_FAILURES_IN_A_ROW = 50
 
 
+class EverythingFails(Exception):
+    pass
+
+
 @dataclass(frozen=True)
 class Separated:
     job: Job
@@ -70,7 +74,7 @@ class Run:
             for job in self._jobs():
                 try:
                     self._start(job, pool)
-                except (AurralUnavailable, VramUnavailable):
+                except (AurralUnavailable, VramUnavailable, EverythingFails):
                     raise
                 except Exception as error:
                     self._record_failure(job, error)
@@ -107,6 +111,8 @@ class Run:
             info = probe(src)
             self._make_room(info.expected_frames)
             audio = decode(src, info)
+            # The duration in a file header can be too short.
+            self._make_room(len(audio))
             src.unlink()
             separated = Separated(job, folder, info, audio, *self._gpu.analyze(audio, info.sample_rate))
         except BaseException:
@@ -152,7 +158,7 @@ class Run:
             self._failures_in_a_row += 1
         self._api.fail(job.media_file_id, self._analyzer_version, f"{type(error).__name__}: {error}")
         if self._failures_in_a_row >= MAX_FAILURES_IN_A_ROW:
-            raise RuntimeError(f"{MAX_FAILURES_IN_A_ROW} tracks failed in a row")
+            raise EverythingFails(f"{MAX_FAILURES_IN_A_ROW} tracks failed in a row")
 
     def _finish(self, separated: Separated) -> bool:
         try:
@@ -192,13 +198,11 @@ def run_jobs(api: AurralApi, codec: str, batch: int, stop_at: float, result: Run
     if not torch.cuda.is_available():
         log.error("CUDA unavailable")
         return 1
-    free, total = torch.cuda.mem_get_info()
-    log.info("VRAM free %.1f GiB of %.1f GiB", free / 2**30, total / 2**30)
     try:
         Run(api, Gpu(stop_at), codec, batch, stop_at, result).run()
     except VramUnavailable:
-        log.error("The GPU stayed full, so the run stops")
-        result.outcome = "vram_unavailable"
+        log.error("The GPU was still full at the deadline")
+        result.outcome = "deadline" if result.uploaded else "vram_unavailable"
     except Exception:
         result.outcome = "failed"
         raise
