@@ -5,6 +5,11 @@ from pathlib import Path
 
 import numpy as np
 
+# Aurral only lists files up to this length, from its own duration data. Demucs needs about 5 GB of memory for one
+# hour of audio, so a file with a wrong duration must not get past the decoder.
+MAX_SECONDS = 15 * 60
+# 15 minutes at 96 kHz.
+MAX_FRAMES = MAX_SECONDS * 96_000
 LOSSLESS_CODECS = {"flac", "alac", "wavpack", "ape", "tta"}
 
 
@@ -38,11 +43,14 @@ def decode(path: Path, sample_rate: int) -> np.ndarray:
     raw = subprocess.run(
         [
             "ffmpeg", "-v", "error", "-i", str(path), "-map", "0:a:0", "-ac", "2",
-            "-f", "f32le", "-ar", str(sample_rate), "pipe:1",
+            "-t", str(MAX_SECONDS + 1), "-f", "f32le", "-ar", str(sample_rate), "pipe:1",
         ],
         check=True, capture_output=True,
     ).stdout
     samples = np.frombuffer(raw, dtype="<f4")
     if samples.size < 2:
         raise RuntimeError("Decoded no audio")
-    return samples[: samples.size // 2 * 2].reshape(-1, 2)
+    frames = samples.size // 2
+    if frames > min(MAX_SECONDS * sample_rate, MAX_FRAMES):
+        raise RuntimeError(f"Longer than {MAX_SECONDS // 60} minutes or {MAX_FRAMES} frames")
+    return samples[: frames * 2].reshape(-1, 2)

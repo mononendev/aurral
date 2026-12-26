@@ -563,7 +563,7 @@ check for the `automix` feature first.
 | ------ | --------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
 | `GET`  | `/api/mix/tracks/:albumId/:trackId`     | Read a track's mix analysis and stem URLs. Returns `status` `ready` or `pending`                               |
 | `GET`  | `/api/mix/stems/:mediaFileId/:stem`     | Stream a `vocals` or `drums` stem. Supports `Range` and a stream `?token=`                                     |
-| `GET`  | `/api/mix/worker/jobs`                  | List files that need analysis for `analyzerVersion`, up to `limit` (1 to 50). Admins only                      |
+| `GET`  | `/api/mix/worker/jobs`                  | List files of up to 15 minutes that need analysis for `analyzerVersion`, up to `limit` (1 to 50). Admins only  |
 | `GET`  | `/api/mix/worker/source/:mediaFileId`   | Download the original file for analysis. Admins only                                                           |
 | `PUT`  | `/api/mix/worker/assets/:mediaFileId`   | Upload `analysis`, `codec` and both stems as multipart, up to 300 MB. `409` when the file changed. Admins only |
 | `POST` | `/api/mix/worker/failures/:mediaFileId` | Record a failed analysis with `analyzerVersion` and `error`. A file stops listing after three. Admins only     |

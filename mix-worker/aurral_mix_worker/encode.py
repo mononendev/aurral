@@ -18,7 +18,7 @@ def encode_stem(audio: np.ndarray, sample_rate: int, codec: str, out: Path) -> N
             "ffmpeg", "-v", "error", "-y", "-f", "f32le", "-ar", str(sample_rate), "-ac", "2",
             "-i", "pipe:0", *_CODEC_ARGS[codec], str(out),
         ],
-        input=samples.tobytes(), capture_output=True,
+        input=memoryview(samples).cast("B"), capture_output=True,
     )
     if result.returncode != 0:
         raise RuntimeError(f"ffmpeg encode failed: {result.stderr.decode(errors='replace')[:500]}")
