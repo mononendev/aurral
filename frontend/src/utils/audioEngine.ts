@@ -1,4 +1,9 @@
-import { createBlendPlayback, type BlendPlayback, type Transition } from "./blendPlayback.ts";
+import {
+  AudioRefused,
+  createBlendPlayback,
+  type BlendPlayback,
+  type Transition,
+} from "./blendPlayback.ts";
 import { CATALOG_PREVIEW_PREFIX } from "../../../lib/deezerPreview.ts";
 import { createSmartRepeat, type SmartRepeatView } from "./smartRepeat/player.ts";
 import { createPlaybackContext } from "./smartRepeat/prepare.ts";
@@ -198,6 +203,7 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
   let blend = false;
   let mixContext: AudioContext | undefined;
   let mixContextUnlocked = false;
+  let mixRefused = false;
   let mixLostInBackground = false;
   let advancing = false;
   let leveling = true;
@@ -214,6 +220,7 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
   const listeners = new Set<() => void>();
   const seekListeners = new Set<() => void>();
   const outputListeners = new Set<() => void>();
+  const listeningChecks = new Set<() => void>();
   const levelingGains = new Map<string, number>();
   let levelingRamp: ReturnType<typeof setInterval> | undefined;
 
@@ -368,13 +375,22 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
     void context.resume().then(
       () => {
         mixContextUnlocked = true;
+        mixRefused = false;
         if (!mix) void context.suspend();
       },
       () => {},
     );
   }
 
+  /** Until a tap unlocks the context, every further try would only add seconds of silence. */
+  function noteRefusal(error: unknown) {
+    if (!(error instanceof AudioRefused)) return;
+    mixRefused = true;
+    mixContextUnlocked = false;
+  }
+
   function canMix() {
+    if (mixRefused) return false;
     if (mixLostInBackground && getBrowserDocument()?.hidden) return false;
     mixLostInBackground = false;
     return !outputSnapshot.airplayWireless && !outputSnapshot.sinkId && node.playbackRate === 1;
@@ -412,6 +428,7 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
     if (entry.tracker.update(position, mix?.duration ?? node.duration)) {
       entry.handlers?.onPlayed?.();
     }
+    for (const check of listeningChecks) check();
   }
 
   function streamFailed(error: MediaError | null) {
@@ -646,7 +663,8 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
       else mix.pause();
       emit();
       return entry.playing ? "playing" : "paused";
-    } catch {
+    } catch (error) {
+      noteRefusal(error);
       if (current !== entry) return "failed";
       if (entry.loaded) return lastPlayPromise;
       loadStream(entry);
@@ -736,6 +754,11 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
     setBlend(enabled: boolean) {
       blend = enabled;
     },
+    /** Call from the tap that turns Blend on, so the next track can already blend on the lock screen. */
+    unlockBlend() {
+      blend = true;
+      unlockMixContext();
+    },
     setSmartRepeat(enabled: boolean) {
       smartRepeat = enabled;
       syncRepeat();
@@ -745,10 +768,11 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
       if (!entry || signal.aborted) return;
       const check = () => {
         if (current !== entry || !entry.playing || entry.tracker.listened < seconds) return;
-        node.removeEventListener("timeupdate", check);
+        listeningChecks.delete(check);
         callback();
       };
-      node.addEventListener("timeupdate", check, { signal });
+      listeningChecks.add(check);
+      signal.addEventListener("abort", () => listeningChecks.delete(check), { once: true });
       check();
     },
     preload(src: string) {
@@ -781,7 +805,8 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
             emit();
             return "playing" as const;
           },
-          () => {
+          (error: unknown) => {
+            noteRefusal(error);
             if (mix !== player || current !== entry) return "failed" as const;
             restoreStream();
             return lastPlayPromise;
@@ -885,9 +910,6 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
       clearTimeout(clipTimeout);
       stopLevelingRamp();
       stopMix();
-      void mixContext?.close().catch(() => {});
-      mixContext = undefined;
-      mixContextUnlocked = false;
       smart.setTrack(null);
       discardPreload();
       current?.loudness?.controller.abort();

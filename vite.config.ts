@@ -9,6 +9,7 @@ const testSetup = {
   setupFiles: [".tests/setup-env.ts", ".tests/setup-vitest.ts"],
   restoreMocks: true,
   testTimeout: 60_000,
+  hookTimeout: 60_000,
 };
 
 export default defineConfig({

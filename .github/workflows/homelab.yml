@@ -64,8 +64,7 @@ jobs:
             - args: ["--frozen-lockfile"]
       # Vitest sizes its pool from the node's 16 cores, but the runner pod is capped at 6; the CPU throttling then
       # timed out integration hooks. 4 workers match the runner's CPU request (and upstream's 4-vCPU runners).
-      # Setup hooks still pass vitest's 10 s limit when other pods keep the node busy.
-      - run: vp run ${{ matrix.suite }} --maxWorkers=4 --hookTimeout=60000
+      - run: vp run ${{ matrix.suite }} --maxWorkers=4
 
   test-mix-worker:
     runs-on: [homelab]

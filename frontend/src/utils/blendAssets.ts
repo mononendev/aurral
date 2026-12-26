@@ -1,4 +1,8 @@
-import { parseMixAnalysis, type MixAnalysis } from "../../../lib/automix/analysis.ts";
+import {
+  MAX_BLEND_DURATION_MS,
+  parseMixAnalysis,
+  type MixAnalysis,
+} from "../../../lib/automix/analysis.ts";
 import { apiFetch, buildAuthenticatedApiUrl, resolveApiPath } from "./api/core.ts";
 
 export type MixTrackRef = { albumId: string; trackId: string };
@@ -15,6 +19,8 @@ export type MixInfo = {
 export const SPLICE_SEC = 0.02;
 
 const PENDING_TTL_MS = 10 * 60 * 1000;
+const FAILED_TTL_MS = 60 * 1000;
+const REQUEST_TIMEOUT_MS = 5000;
 
 type Cached = { info: MixInfo | null; expires: number };
 
@@ -32,24 +38,26 @@ function readStems(value: unknown): MixStems | null {
   return { codec, vocalsUrl, drumsUrl };
 }
 
-async function requestMixInfo(ref: MixTrackRef): Promise<Cached | null> {
+async function requestMixInfo(ref: MixTrackRef): Promise<Cached> {
+  const failed = () => ({ info: null, expires: Date.now() + FAILED_TTL_MS });
   try {
     const response = await apiFetch(
       resolveApiPath(
         `/mix/tracks/${encodeURIComponent(ref.albumId)}/${encodeURIComponent(ref.trackId)}`,
       ),
+      { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
     );
     const body: unknown = await response.json();
-    if (!isRecord(body)) return null;
+    if (!isRecord(body)) return failed();
     const { status, mediaFileId, analysis, stems } = body;
     if (status === "pending") return { info: null, expires: Date.now() + PENDING_TTL_MS };
-    if (status !== "ready" || typeof mediaFileId !== "number") return null;
+    if (status !== "ready" || typeof mediaFileId !== "number") return failed();
     return {
       info: { mediaFileId, analysis: parseMixAnalysis(analysis), stems: readStems(stems) },
       expires: Infinity,
     };
   } catch {
-    return null;
+    return failed();
   }
 }
 
@@ -71,13 +79,21 @@ export async function fetchMixInfo(ref: MixTrackRef, signal?: AbortSignal) {
   if (!request) {
     request = requestMixInfo(ref)
       .then((result) => {
-        if (result) cache.set(key, result);
-        return result?.info ?? null;
+        cache.set(key, result);
+        return result.info;
       })
       .finally(() => inflight.delete(key));
     inflight.set(key, request);
   }
   return signal ? Promise.race([request, untilAborted(signal)]) : request;
+}
+
+/** Whether both tracks have an analysis and fit in memory. Without that a mix has nothing to do. */
+export async function canBlend(current: MixTrackRef, next: MixTrackRef, signal: AbortSignal) {
+  const infos = await Promise.all([fetchMixInfo(current, signal), fetchMixInfo(next, signal)]);
+  return infos.every(
+    (info) => info?.analysis && info.analysis.durationSec * 1000 <= MAX_BLEND_DURATION_MS,
+  );
 }
 
 /** The same stream with a lossless transcode, so stems line up with the decoded original. */

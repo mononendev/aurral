@@ -125,7 +125,7 @@ test("jobs list a new media file and reject a bad analyzer version", async () =>
 });
 
 test("jobs leave out long recordings and put failed files last", async () => {
-  const set = addTrack(15 * 60_000 + 1);
+  const set = addTrack(10 * 60_000 + 1);
   const failed = addTrack();
   const res = await admin.request(`/mix/worker/failures/${failed.fileId}`, {
     method: "POST",

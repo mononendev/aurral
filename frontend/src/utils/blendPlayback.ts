@@ -1,6 +1,7 @@
 import { planTransition, type TrackMix } from "../../../lib/automix/planner.ts";
 import type { TransitionRecipe } from "../../../lib/automix/automation.ts";
 import {
+  canBlend,
   decodeStemWindow,
   fetchMixInfo,
   losslessSrc,
@@ -16,7 +17,7 @@ export type { MixTrackRef } from "./blendAssets.ts";
 
 export type Transition = { src: string; current: MixTrackRef; next: MixTrackRef };
 
-/** The current track's mix info is awaited before playback starts, so a slow server must not stall it. */
+/** The mix info is awaited before playback starts, so a slow server must not stall it. */
 const START_INFO_WAIT_MS = 1500;
 /** The renderer pulls in the stretch WASM, so it loads when the first overlap is rendered. */
 const loadRenderer = () => import("./blendRender.ts");
@@ -26,12 +27,15 @@ if (import.meta.env.DEV && typeof window !== "undefined") void loadRenderer();
 /** iOS leaves `resume()` pending when it refuses to start audio, so a start has to be bounded. */
 const START_CONTEXT_WAIT_MS = 3000;
 
+/** The browser did not let the mix make sound, so nothing but a tap will change that. */
+export class AudioRefused extends Error {}
+
 async function startContext(context: AudioContext) {
   await Promise.race([
     context.resume(),
     new Promise((done) => setTimeout(done, START_CONTEXT_WAIT_MS)),
   ]);
-  if (context.state !== "running") throw new Error("The audio output did not start");
+  if (context.state !== "running") throw new AudioRefused("The audio output did not start");
 }
 
 /** Leveling gain that may arrive after decoding; `node` is whichever gain node plays the deck. */
@@ -53,6 +57,9 @@ type Deck = Decoded & {
   origin: number;
   source: AudioBufferSourceNode;
 };
+
+const startSignal = (signal: AbortSignal) =>
+  AbortSignal.any([signal, AbortSignal.timeout(START_INFO_WAIT_MS)]);
 
 export type BlendPlayback = ReturnType<typeof createBlendPlayback>;
 
@@ -156,7 +163,7 @@ export function createBlendPlayback(
         Promise.race([deck.level.ready, new Promise((done) => setTimeout(done, LEVEL_WAIT_MS))]),
       ),
     );
-    return renderTransition(context, a, b, recipe, out.level.gain, inn.level.gain);
+    return renderTransition(context, a, b, recipe, out.level.gain, inn.level.gain, signal);
   }
 
   async function renderBest(
@@ -242,12 +249,7 @@ export function createBlendPlayback(
     ref: MixTrackRef | undefined,
     signal: AbortSignal,
     level: Promise<number>,
-    infoWaitMs?: number,
   ): Promise<Decoded> {
-    const infoSignal =
-      infoWaitMs === undefined
-        ? signal
-        : AbortSignal.any([signal, AbortSignal.timeout(infoWaitMs)]);
     const levelState: Leveler = { gain: 1, ready: Promise.resolve() };
     levelState.ready = level.then(
       (gain) => {
@@ -256,7 +258,7 @@ export function createBlendPlayback(
       },
       () => {},
     );
-    const info = ref ? await fetchMixInfo(ref, infoSignal) : null;
+    const info = ref ? await fetchMixInfo(ref, signal) : null;
     signal.throwIfAborted();
     const lossy = info?.stems && info.analysis && !info.analysis.source.lossless;
     let decodedSrc = lossy ? losslessSrc(src) : src;
@@ -310,10 +312,15 @@ export function createBlendPlayback(
       if (!keep) {
         stop();
         current = undefined;
-        const [track] = await Promise.all([
-          reusable ?? decode(src, transition?.current, signal, level, START_INFO_WAIT_MS),
-          startContext(context),
-        ]);
+        const decoded = async () => {
+          if (
+            transition &&
+            !(await canBlend(transition.current, transition.next, startSignal(signal)))
+          )
+            throw new Error("Nothing to blend");
+          return reusable ?? decode(src, transition?.current, signal, level);
+        };
+        const [track] = await Promise.all([decoded(), startContext(context)]);
         signal.throwIfAborted();
         const start = takeSeek(offset);
         const at = context.currentTime;
@@ -324,7 +331,11 @@ export function createBlendPlayback(
         };
       }
       if (!transition) return;
-      void decode(transition.src, transition.next, signal, nextLevel)
+      void canBlend(transition.current, transition.next, signal)
+        .then((ready) => {
+          if (!ready) throw new Error("Nothing to blend");
+          return decode(transition.src, transition.next, signal, nextLevel);
+        })
         .then((track) => {
           if (signal.aborted) return;
           following = track;

@@ -809,10 +809,14 @@ export function AudioQueueProvider({ children }: { children: ReactNode }) {
     writeFlag(LEVELING_KEY, enabled);
   }, []);
 
-  const setBlendEnabled = useCallback((enabled: boolean) => {
-    setBlendState(enabled);
-    writeFlag(BLEND_KEY, enabled);
-  }, []);
+  const setBlendEnabled = useCallback(
+    (enabled: boolean) => {
+      if (enabled) engine.unlockBlend();
+      setBlendState(enabled);
+      writeFlag(BLEND_KEY, enabled);
+    },
+    [engine],
+  );
 
   const setShuffleEnabled = useCallback(
     (enabled: boolean) => {

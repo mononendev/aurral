@@ -10,6 +10,30 @@ const transition = (id: number) => ({
   next: { albumId: `${id + 1}`, trackId: `${id + 1}` },
 });
 
+/** Tracks from 90 on are not analyzed yet. */
+const mixInfo = (url: string) => {
+  const mediaFileId = Number(url.split("/").at(-1));
+  if (mediaFileId >= 90) return { status: "pending", mediaFileId };
+  const analysis = {
+    version: 1,
+    analyzerVersion: "1.1.0-aac",
+    source: { path: "/a.flac", size: 1, mtimeMs: 1, lossless: true, codec: "flac" },
+    sampleRate: 48000,
+    frames: 180 * 48000,
+    durationSec: 180,
+    bpm: null,
+    gridConfidence: 0,
+    beats: [],
+    downbeats: [],
+    key: null,
+    phrases: [],
+    curves: null,
+    mixIn: [],
+    mixOut: [],
+  };
+  return { status: "ready", mediaFileId, analysis, stems: null };
+};
+
 class FakeAudio extends EventTarget {
   src = "";
   preload = "";
@@ -103,7 +127,7 @@ beforeEach(() => {
   vi.stubGlobal("fetch", (input: unknown) =>
     Promise.resolve(
       String(input).includes("/mix/tracks/")
-        ? Response.json({ status: "pending", mediaFileId: 1 })
+        ? Response.json(mixInfo(String(input)))
         : new Response(new Uint8Array(8), { headers: { "content-type": "audio/mpeg" } }),
     ),
   );
@@ -144,12 +168,42 @@ test("a mix can start on the lock screen after a track that did not mix", async 
   assert.equal(engine.getSnapshot().isPlaying, true);
 });
 
+test("the tap that turns Blend on is enough for a mix on the lock screen", async () => {
+  const { node, engine, tap } = setup();
+  engine.setBlend(false);
+  await tap(() => engine.load({ src: track(1) }));
+  assert.equal(TapContext.created.length, 0);
+  await tap(() => engine.unlockBlend());
+  page.hidden = true;
+  engine.load({ src: track(2), transition: transition(2) });
+  await vi.advanceTimersByTimeAsync(0);
+  assert.equal(node.src, "");
+  assert.equal(engine.getSnapshot().isPlaying, true);
+});
+
+test("a track streams at once when it or the next one has no analysis", async () => {
+  const { node, engine, tap } = setup();
+  for (const id of [89, 90]) {
+    await tap(() => engine.load({ src: track(id), transition: transition(id) }));
+    assert.equal(node.src, track(id));
+    assert.equal(engine.getSnapshot().isPlaying, true);
+  }
+});
+
 test("a track streams when the phone refuses to start the mix", async () => {
-  const { node, engine } = setup();
+  const { node, engine, tap } = setup();
   engine.load({ src: track(1), transition: transition(1) });
   await vi.advanceTimersByTimeAsync(3000);
   assert.equal(node.src, track(1));
   assert.equal(engine.getSnapshot().isPlaying, true);
+
+  // One refusal is enough: the next tracks start without that wait, until a tap allows the mix again.
+  engine.load({ src: track(2), transition: transition(2) });
+  assert.equal(node.src, track(2));
+  await tap(() => engine.load({ src: track(3) }));
+  engine.load({ src: track(4), transition: transition(4) });
+  await vi.advanceTimersByTimeAsync(0);
+  assert.equal(node.src, "");
 });
 
 test("an interrupted mix carries on as a stream at the same position", async () => {

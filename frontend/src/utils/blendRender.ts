@@ -49,21 +49,43 @@ const channelsOf = (buffer: AudioBuffer): Channels => [
   buffer.getChannelData(Math.min(1, buffer.numberOfChannels - 1)),
 ];
 
-const layerFrame = (
-  deck: DeckChannels,
-  channel: number,
-  frame: number,
-  rest: number,
-  vocalGain: number,
-  drumGain: number,
-) => {
-  const stemFrame = frame - deck.stemsFromFrame;
-  return (
-    (deck.orig[channel]?.[frame] ?? 0) * rest +
-    (deck.vocals?.[channel]?.[stemFrame] ?? 0) * vocalGain +
-    (deck.drums?.[channel]?.[stemFrame] ?? 0) * drumGain
-  );
-};
+const GAIN_STEP_FRAMES = 64;
+
+/**
+ * One gain per frame. The curve is read every 64 frames and is linear in between, because reading it
+ * for each of the million frames of an overlap blocks the page for seconds.
+ */
+function gainPerFrame(
+  gain: (sec: number) => number,
+  startFrame: number,
+  frames: number,
+  rate: number,
+) {
+  const gains = new Float32Array(frames);
+  let from = gain(startFrame / rate);
+  for (let block = 0; block < frames; block += GAIN_STEP_FRAMES) {
+    const to = gain((startFrame + block + GAIN_STEP_FRAMES) / rate);
+    const step = (to - from) / GAIN_STEP_FRAMES;
+    const count = Math.min(GAIN_STEP_FRAMES, frames - block);
+    for (let i = 0; i < count; i++) gains[block + i] = from + step * i;
+    from = to;
+  }
+  return gains;
+}
+
+/** Adds `source * gain` to `target`. `target[0]` lines up with `source[offset]`. */
+function addLayer(
+  target: Float32Array,
+  source: Float32Array | undefined,
+  offset: number,
+  gain: Float32Array,
+) {
+  if (!source) return;
+  const end = Math.min(target.length, source.length - offset);
+  for (let i = Math.max(0, -offset); i < end; i++) {
+    target[i] = (target[i] ?? 0) + (source[i + offset] ?? 0) * (gain[i] ?? 0);
+  }
+}
 
 /**
  * Mixes the original and stem layers of one deck in source time:
@@ -77,15 +99,17 @@ export function mixLayers(
   gains: LayerGains,
 ): Channels {
   const out: Channels = [new Float32Array(frames), new Float32Array(frames)];
-  for (let i = 0; i < frames; i++) {
-    const frame = startFrame + i;
-    const sourceSec = frame / sampleRate;
-    const rest = gains.rest(sourceSec);
-    const vocalGain = deck.vocals ? gains.vocals(sourceSec) - rest : 0;
-    const drumGain = deck.drums ? gains.drums(sourceSec) - rest : 0;
-    for (const [channel, target] of out.entries()) {
-      target[i] = layerFrame(deck, channel, frame, rest, vocalGain, drumGain);
-    }
+  const stemStart = startFrame - deck.stemsFromFrame;
+  const layers: Array<[Channels | undefined, number, (sourceSec: number) => number]> = [
+    [deck.orig, startFrame, gains.rest],
+    [deck.vocals, stemStart, (sec) => gains.vocals(sec) - gains.rest(sec)],
+    [deck.drums, stemStart, (sec) => gains.drums(sec) - gains.rest(sec)],
+  ];
+  for (const [source, offset, gain] of layers) {
+    if (!source) continue;
+    const perFrame = gainPerFrame(gain, startFrame, frames, sampleRate);
+    for (const [channel, target] of out.entries())
+      addLayer(target, source[channel], offset, perFrame);
   }
   return out;
 }
@@ -103,16 +127,19 @@ export function addBands(
   level: number,
 ) {
   const alpha = 1 - Math.exp((-2 * Math.PI * SPLIT_HZ) / sampleRate);
+  const frames = out[0]?.length ?? 0;
+  const highGain = gainPerFrame(gain, 0, frames, sampleRate);
+  const lowGain = gainPerFrame(low, 0, frames, sampleRate);
   for (let c = 0; c < 2; c++) {
     const target = out[c];
     const x = input[c];
     if (!target || !x) continue;
     let state = 0;
     for (let i = 0; i < target.length; i++) {
-      const t = i / sampleRate;
       const sample = x[i] ?? 0;
       state += alpha * (sample - state);
-      target[i] = (target[i] ?? 0) + level * ((sample - state) * gain(t) + state * low(t));
+      const mixed = (sample - state) * (highGain[i] ?? 0) + state * (lowGain[i] ?? 0);
+      target[i] = (target[i] ?? 0) + level * mixed;
     }
   }
 }
@@ -289,6 +316,12 @@ async function incomingLayers(
   return stretched ? stretchLayers(layers, rate, start, recipe, frames) : layers;
 }
 
+/** Lets the page handle taps between two steps, and stops a render that nobody waits for any more. */
+async function breathe(signal: AbortSignal) {
+  await new Promise((done) => setTimeout(done, 0));
+  signal.throwIfAborted();
+}
+
 export async function renderTransition(
   context: BaseAudioContext,
   a: DeckAudio,
@@ -296,6 +329,7 @@ export async function renderTransition(
   recipe: TransitionRecipe,
   gainA: number,
   gainB: number,
+  signal: AbortSignal,
 ): Promise<AudioBuffer | null> {
   const rate = context.sampleRate;
   const overlap = Math.round(recipe.durationSec * rate);
@@ -305,23 +339,29 @@ export async function renderTransition(
   if (!windowsFit(a, b, recipe)) return null;
 
   const out: Channels = [new Float32Array(frames), new Float32Array(frames)];
+  const outgoing = outgoingLayers(a, recipe, rate, frames);
+  await breathe(signal);
   addBands(
     out,
-    outgoingLayers(a, recipe, rate, frames),
+    outgoing,
     rate,
     automation(recipe, "outgoing.gain"),
     automation(recipe, "outgoing.low"),
     gainA,
   );
+  await breathe(signal);
+  const incoming = await incomingLayers(b, recipe, rate, frames);
+  await breathe(signal);
   addBands(
     out,
-    await incomingLayers(b, recipe, rate, frames),
+    incoming,
     rate,
     automation(recipe, "incoming.gain"),
     automation(recipe, "incoming.low"),
     gainB,
   );
 
+  await breathe(signal);
   limitPeaks(out, rate);
   // The original B deck fades in over the same last SPLICE_SEC, so the join has no step.
   for (const samples of out) {

@@ -2,8 +2,11 @@
 
 export const MIX_ANALYZER_VERSION_PATTERN = /^\d+\.\d+\.\d+-(aac|flac)$/;
 
-/** Blend holds whole decoded tracks in memory, so recorded sets and other long files never blend. */
-export const MAX_BLEND_DURATION_MS = 15 * 60_000;
+/**
+ * Blend holds two decoded tracks and a decoded stem in memory, about 23 MB per minute each. Phones kill a page
+ * that needs much more than half a gigabyte, so recorded sets and other long files never blend.
+ */
+export const MAX_BLEND_DURATION_MS = 10 * 60_000;
 
 export type MixCandidate = { timeSec: number; beat: number | null; score: number };
 
