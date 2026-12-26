@@ -24,12 +24,17 @@ class FakeAurral:
         self.uploaded: list[int] = []
         self.failures: list[int] = []
         self.changed: dict[int, Job] = {}
+        self.moved: set[int] = set()
 
     def jobs(self, analyzer_version, limit):
         return self.pending[: min(limit, self.page)]
 
     def download(self, source_url, dest):
-        dest.write_bytes(b"")
+        media_file_id = int(source_url.rsplit("/", 1)[1])
+        if media_file_id in self.moved:
+            return False
+        dest.write_text(str(media_file_id))
+        return True
 
     def upload(self, media_file_id, analysis, codec, vocals, drums):
         if media_file_id in self.changed:
@@ -55,13 +60,16 @@ class FakeGpu:
 @pytest.fixture
 def run(tmp_path, monkeypatch):
     broken: set[int] = set()
-    monkeypatch.setattr(worker, "WORK_DIR", tmp_path / "work")
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.setattr(worker, "WORK_DIR", work)
+    monkeypatch.setattr(worker, "MAX_FAILURES_IN_A_ROW", 10)
     monkeypatch.setattr(worker, "probe", lambda path: audio.Probe(8000, "flac"))
     monkeypatch.setattr(worker, "detect_key", lambda *args: None)
     monkeypatch.setattr(worker, "encode_stem", lambda samples, rate, codec, out: out.write_bytes(b"x"))
 
-    def decode(path, sample_rate):
-        if int(path.parent.name) in broken:
+    def decode(path, info):
+        if int(path.read_text()) in broken:
             raise RuntimeError("Decoded no audio")
         return np.zeros((16000, 2), dtype=np.float32)
 
@@ -72,7 +80,7 @@ def run(tmp_path, monkeypatch):
         try:
             worker.Run(api, FakeGpu(), "aac", 20, stop_at, result).run()
         finally:
-            assert not list((tmp_path / "work").glob("*/*"))
+            assert not list(work.iterdir())
         return result
 
     start.broken = broken
@@ -99,6 +107,33 @@ def test_a_track_that_changed_midway_is_analyzed_again(run):
     result = run(aurral)
     assert sorted(aurral.uploaded) == [1, 2]
     assert result.source_changed == 1
+
+
+def test_an_album_that_moves_midway_does_not_end_the_run(run):
+    aurral = FakeAurral([job(i) for i in range(1, 76)])
+    aurral.moved.update(range(5, 17))
+    result = run(aurral)
+    assert (result.outcome, result.uploaded, result.failed, result.source_changed) == ("completed", 63, 0, 12)
+
+
+def test_tracks_that_are_too_long_do_not_end_the_run(run, monkeypatch):
+    def refuse(path, info):
+        raise audio.TrackTooLong("Longer than 450 s at 192000 Hz")
+
+    monkeypatch.setattr(worker, "decode", refuse)
+    result = run(FakeAurral([job(i) for i in range(1, 16)]))
+    assert (result.outcome, result.failed) == ("completed", 15)
+
+
+def test_long_tracks_wait_until_the_ones_before_them_are_done(run, monkeypatch):
+    aurral = FakeAurral([job(i) for i in range(1, 6)])
+    at_decode: list[int] = []
+    decode = worker.decode
+    monkeypatch.setattr(worker, "probe", lambda path: audio.Probe(48_000, "flac", 14 * 60))
+    monkeypatch.setattr(worker, "decode", lambda path, info: at_decode.append(len(aurral.uploaded)) or decode(path, info))
+    monkeypatch.setattr(worker, "MAX_FRAMES_IN_MEMORY", 14 * 60 * 48_000)
+    run(aurral)
+    assert at_decode == [0, 1, 2, 3, 4]
 
 
 def test_a_run_stops_when_everything_fails(run):
@@ -173,8 +208,8 @@ def test_decode_refuses_a_file_that_is_longer_than_its_library_entry(monkeypatch
     monkeypatch.setattr(
         audio.subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(args, 0, stdout=decoded)
     )
-    with pytest.raises(RuntimeError, match="Longer than"):
-        audio.decode("x.flac", 8000)
+    with pytest.raises(audio.TrackTooLong):
+        audio.decode("x.flac", audio.Probe(8000, "flac"))
 
 
 @pytest.mark.parametrize(
@@ -182,8 +217,9 @@ def test_decode_refuses_a_file_that_is_longer_than_its_library_entry(monkeypatch
     [
         ("CUDA out of memory. Tried to allocate 20.00 MiB", True),
         ("CUDA error: CUBLAS_STATUS_ALLOC_FAILED when calling `cublasCreate(handle)`", True),
+        ("CUDA error: device-side assert triggered", False),
         ("Decoded no audio", False),
     ],
 )
-def test_gpu_errors_are_told_apart_from_track_errors(message, expected):
-    assert gpu.is_gpu_error(RuntimeError(message)) is expected
+def test_a_full_card_is_told_apart_from_other_errors(message, expected):
+    assert gpu.is_full_card(RuntimeError(message)) is expected

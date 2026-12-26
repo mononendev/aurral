@@ -2,6 +2,7 @@ import logging
 import os
 import shutil
 import sys
+import tempfile
 import time
 from collections import deque
 from collections.abc import Iterator
@@ -14,7 +15,7 @@ import numpy as np
 
 from . import features
 from .api import AurralApi, AurralUnavailable, Job
-from .audio import MAX_FRAMES, Probe, decode, probe
+from .audio import Probe, TrackTooLong, decode, probe
 from .encode import EXTENSIONS, encode_stem
 from .gpu import Gpu, VramUnavailable
 from .key import detect_key
@@ -23,13 +24,17 @@ from .separate import Stem
 log = logging.getLogger("aurral_mix_worker")
 WORK_DIR = Path("/tmp/mixjob")
 FINISHERS = 2
-# A full disk or a broken model fails every track. Without this, one run would use up every track's attempts.
-MAX_FAILURES_IN_A_ROW = 10
+# About 20 minutes of 48 kHz audio. Finishing a track takes about 50 bytes of memory per frame.
+MAX_FRAMES_IN_MEMORY = 60_000_000
+# A full disk or a broken GPU fails every track. Without this, one run would use up every track's attempts.
+# One bad album must not reach it.
+MAX_FAILURES_IN_A_ROW = 50
 
 
 @dataclass(frozen=True)
 class Separated:
     job: Job
+    folder: Path
     info: Probe
     audio: np.ndarray
     vocals: Stem
@@ -91,26 +96,28 @@ class Run:
                 yield job
 
     def _start(self, job: Job, pool: ThreadPoolExecutor) -> None:
-        info, audio = self._load(job)
-        self._make_room(len(audio))
-        separated = Separated(job, info, audio, *self._gpu.analyze(audio, info.sample_rate))
-        self._finishing.append((job, len(audio), pool.submit(self._finish, separated)))
-
-    def _load(self, job: Job) -> tuple[Probe, np.ndarray]:
-        folder = WORK_DIR / str(job.media_file_id)
-        folder.mkdir(parents=True, exist_ok=True)
-        src = folder / f"src{Path(job.path).suffix or f'.{job.format}'}"
+        # Not named after the file: Aurral can list a file again while its first analysis is still finishing.
+        folder = Path(tempfile.mkdtemp(dir=WORK_DIR))
         try:
-            self._api.download(job.source_url, src)
+            src = folder / f"src{Path(job.path).suffix or f'.{job.format}'}"
+            if not self._api.download(job.source_url, src):
+                self._skip(job)
+                shutil.rmtree(folder)
+                return
             info = probe(src)
-            return info, decode(src, info.sample_rate)
-        finally:
-            src.unlink(missing_ok=True)
+            self._make_room(info.expected_frames)
+            audio = decode(src, info)
+            src.unlink()
+            separated = Separated(job, folder, info, audio, *self._gpu.analyze(audio, info.sample_rate))
+        except BaseException:
+            shutil.rmtree(folder, ignore_errors=True)
+            raise
+        self._finishing.append((job, len(audio), pool.submit(self._finish, separated)))
 
     def _make_room(self, frames: int) -> None:
         """Caps the audio held in memory, because one album can be nothing but long tracks."""
         while self._finishing and (
-            len(self._finishing) > FINISHERS or frames + sum(held for _, held, _ in self._finishing) > MAX_FRAMES
+            len(self._finishing) > FINISHERS or frames + sum(held for _, held, _ in self._finishing) > MAX_FRAMES_IN_MEMORY
         ):
             self._settle_oldest()
 
@@ -132,18 +139,28 @@ class Run:
             log.info("Uploaded %s", job.media_file_id)
             self._result.uploaded += 1
         else:
-            log.info("Source changed for %s", job.media_file_id)
-            self._result.source_changed += 1
+            self._skip(job)
+
+    def _skip(self, job: Job) -> None:
+        log.info("Source changed for %s", job.media_file_id)
+        self._result.source_changed += 1
 
     def _record_failure(self, job: Job, error: Exception) -> None:
         log.error("Job %s failed", job.media_file_id, exc_info=error)
         self._result.failed += 1
-        self._failures_in_a_row += 1
+        if not isinstance(error, TrackTooLong):
+            self._failures_in_a_row += 1
         self._api.fail(job.media_file_id, self._analyzer_version, f"{type(error).__name__}: {error}")
         if self._failures_in_a_row >= MAX_FAILURES_IN_A_ROW:
             raise RuntimeError(f"{MAX_FAILURES_IN_A_ROW} tracks failed in a row")
 
     def _finish(self, separated: Separated) -> bool:
+        try:
+            return self._analyze_and_upload(separated)
+        finally:
+            shutil.rmtree(separated.folder, ignore_errors=True)
+
+    def _analyze_and_upload(self, separated: Separated) -> bool:
         job, info, audio = separated.job, separated.info, separated.audio
         rate, frames = info.sample_rate, len(audio)
         vocals = separated.vocals.at(rate, frames)
@@ -162,15 +179,11 @@ class Run:
             key=detect_key(audio, drums, rate),
             curve=features.curves(audio, vocals, drums, rate),
         )
-        folder = WORK_DIR / str(job.media_file_id)
         ext = EXTENSIONS[self._codec]
-        vocals_path, drums_path = folder / f"vocals.{ext}", folder / f"drums.{ext}"
-        try:
-            encode_stem(vocals, rate, self._codec, vocals_path)
-            encode_stem(drums, rate, self._codec, drums_path)
-            return self._api.upload(job.media_file_id, analysis, self._codec, vocals_path, drums_path)
-        finally:
-            shutil.rmtree(folder, ignore_errors=True)
+        vocals_path, drums_path = separated.folder / f"vocals.{ext}", separated.folder / f"drums.{ext}"
+        encode_stem(vocals, rate, self._codec, vocals_path)
+        encode_stem(drums, rate, self._codec, drums_path)
+        return self._api.upload(job.media_file_id, analysis, self._codec, vocals_path, drums_path)
 
 
 def run_jobs(api: AurralApi, codec: str, batch: int, stop_at: float, result: RunResult) -> int:
@@ -182,9 +195,9 @@ def run_jobs(api: AurralApi, codec: str, batch: int, stop_at: float, result: Run
     free, total = torch.cuda.mem_get_info()
     log.info("VRAM free %.1f GiB of %.1f GiB", free / 2**30, total / 2**30)
     try:
-        Run(api, Gpu(), codec, batch, stop_at, result).run()
+        Run(api, Gpu(stop_at), codec, batch, stop_at, result).run()
     except VramUnavailable:
-        log.error("The GPU stayed full, stopping the run")
+        log.error("The GPU stayed full, so the run stops")
         result.outcome = "vram_unavailable"
     except Exception:
         result.outcome = "failed"
@@ -211,9 +224,10 @@ def main() -> int:
     run_id = None
     try:
         run_id = api.start_run()
-    except httpx.HTTPError:
+    except (httpx.HTTPError, AurralUnavailable):
         log.exception("Couldn't report the run start to Aurral")
     result = RunResult()
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
     try:
         return run_jobs(api, codec, batch, stop_at, result)
     finally:
