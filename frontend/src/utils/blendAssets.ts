@@ -90,10 +90,11 @@ export async function fetchMixInfo(ref: MixTrackRef, signal?: AbortSignal) {
 
 /** Whether both tracks have an analysis and fit in memory. Without that a mix has nothing to do. */
 export async function canBlend(current: MixTrackRef, next: MixTrackRef, signal: AbortSignal) {
-  const infos = await Promise.all([fetchMixInfo(current, signal), fetchMixInfo(next, signal)]);
-  return infos.every(
-    (info) => info?.analysis && info.analysis.durationSec * 1000 <= MAX_BLEND_DURATION_MS,
-  );
+  const fits = (info: MixInfo | null) =>
+    Boolean(info?.analysis && info.analysis.durationSec * 1000 <= MAX_BLEND_DURATION_MS);
+  const following = fetchMixInfo(next, signal);
+  // Decided by the first answer when it is no, so a server that hangs costs one wait and not one per track.
+  return fits(await fetchMixInfo(current, signal)) && fits(await following);
 }
 
 /** The same stream with a lossless transcode, so stems line up with the decoded original. */
