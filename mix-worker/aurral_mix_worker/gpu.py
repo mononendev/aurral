@@ -8,8 +8,6 @@ from .separate import Stem, StemSeparator
 
 log = logging.getLogger("aurral_mix_worker")
 
-# llama-server, Jellyfin and Immich share the card and can fill it for a while.
-WAIT_LIMIT_SECONDS = 2 * 60 * 60
 WAIT_STEP_SECONDS = 60
 
 
@@ -23,12 +21,21 @@ def is_full_card(error: RuntimeError) -> bool:
     return "out of memory" in text or "ALLOC_FAILED" in text
 
 
+def log_free_memory() -> None:
+    import torch
+
+    # The first call that starts CUDA in this process, which already fails on a full card.
+    free, total = torch.cuda.mem_get_info()
+    log.info("VRAM free %.1f GiB of %.1f GiB", free / 2**30, total / 2**30)
+
+
 class Gpu:
-    """The two GPU models. Every call waits while other programs fill the card."""
+    """The two GPU models. llama-server, Jellyfin and Immich can fill the card, so every call waits for room."""
 
     def __init__(self, stop_at: float) -> None:
         self._stop_at = stop_at
         self._short_segments = False
+        self._with_vram(log_free_memory)
         self._separator = self._with_vram(lambda: StemSeparator("cuda"))
         self._tracker = self._with_vram(lambda: BeatTracker("cuda"))
 
@@ -49,7 +56,6 @@ class Gpu:
     def _with_vram(self, call, need_less=lambda: False):
         import torch
 
-        give_up_at = min(time.monotonic() + WAIT_LIMIT_SECONDS, self._stop_at)
         while True:
             try:
                 return call()
@@ -61,6 +67,6 @@ class Gpu:
             torch.cuda.empty_cache()
             if need_less():
                 continue
-            if time.monotonic() + WAIT_STEP_SECONDS > give_up_at:
+            if time.monotonic() + WAIT_STEP_SECONDS > self._stop_at:
                 raise VramUnavailable
             time.sleep(WAIT_STEP_SECONDS)

@@ -17,7 +17,7 @@ from . import features
 from .api import AurralApi, AurralUnavailable, Job
 from .audio import Probe, TrackTooLong, decode, probe
 from .encode import EXTENSIONS, encode_stem
-from .gpu import WAIT_STEP_SECONDS, Gpu, VramUnavailable
+from .gpu import Gpu, VramUnavailable
 from .key import detect_key
 from .separate import Stem
 
@@ -198,13 +198,11 @@ def run_jobs(api: AurralApi, codec: str, batch: int, stop_at: float, result: Run
     if not torch.cuda.is_available():
         log.error("CUDA unavailable")
         return 1
-    free, total = torch.cuda.mem_get_info()
-    log.info("VRAM free %.1f GiB of %.1f GiB", free / 2**30, total / 2**30)
     try:
         Run(api, Gpu(stop_at), codec, batch, stop_at, result).run()
     except VramUnavailable:
-        log.error("The GPU stayed full, so the run stops")
-        result.outcome = "deadline" if time.monotonic() >= stop_at - WAIT_STEP_SECONDS else "vram_unavailable"
+        log.error("The GPU was still full at the deadline")
+        result.outcome = "deadline" if result.uploaded else "vram_unavailable"
     except Exception:
         result.outcome = "failed"
         raise

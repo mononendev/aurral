@@ -1,4 +1,6 @@
 import subprocess
+import sys
+from types import SimpleNamespace
 
 import httpx
 import numpy as np
@@ -210,6 +212,29 @@ def test_decode_refuses_a_file_that_is_longer_than_its_library_entry(monkeypatch
     )
     with pytest.raises(audio.TrackTooLong):
         audio.decode("x.flac", audio.Probe(8000, "flac"))
+
+
+def test_the_worker_waits_for_room_on_a_full_card(monkeypatch):
+    answers = iter([RuntimeError("CUDA error: out of memory")] * 200 + ["models"])
+    clock = [0.0]
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=SimpleNamespace(empty_cache=lambda: None)))
+    monkeypatch.setattr(gpu.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(gpu.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+
+    def load():
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    card = gpu.Gpu.__new__(gpu.Gpu)
+    card._stop_at = float("inf")
+    assert card._with_vram(load) == "models"
+    assert clock[0] == 200 * gpu.WAIT_STEP_SECONDS
+
+    card._stop_at = clock[0] + 90
+    with pytest.raises(gpu.VramUnavailable):
+        card._with_vram(lambda: (_ for _ in ()).throw(RuntimeError("CUDA error: out of memory")))
 
 
 @pytest.mark.parametrize(
