@@ -5,13 +5,15 @@ import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { db } from "../../config/db-sqlite.ts";
 import type { LibraryMediaFilesRow, MixAssetsRow } from "../../db/rows.ts";
-import { parseMixAnalysis, type MixAnalysis } from "../../../lib/automix/analysis.ts";
+import {
+  MAX_BLEND_DURATION_MS,
+  parseMixAnalysis,
+  type MixAnalysis,
+} from "../../../lib/automix/analysis.ts";
 import { resolveLibraryTrackPath } from "../libraryReadModel.ts";
 import { stemContentType, stemPath, type MixCodec, type MixStem } from "./mixStorage.ts";
 
 const MAX_ATTEMPTS = 3;
-// Blend decodes whole tracks in memory, so it never uses recorded sets and other files this long.
-const MAX_DURATION_MS = 15 * 60_000;
 const MAX_ERROR_LENGTH = 2000;
 const CODECS: readonly MixCodec[] = ["aac", "flac"];
 
@@ -34,7 +36,7 @@ const jobsStmt = db.prepare<
    FROM library_media_files media
    LEFT JOIN mix_assets mix ON mix.media_file_id = media.id
    WHERE media.available = 1 AND media.source IN ('aurral','readonly','flow')
-     AND IFNULL(media.duration_ms, 0) <= ${MAX_DURATION_MS}
+     AND IFNULL(media.duration_ms, 0) <= ${MAX_BLEND_DURATION_MS}
      AND (mix.media_file_id IS NULL
        OR mix.path != media.path
        OR mix.size != media.size

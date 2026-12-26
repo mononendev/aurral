@@ -1,9 +1,11 @@
 import { createBlendPlayback, type BlendPlayback, type Transition } from "./blendPlayback.ts";
 import { CATALOG_PREVIEW_PREFIX } from "../../../lib/deezerPreview.ts";
 import { createSmartRepeat, type SmartRepeatView } from "./smartRepeat/player.ts";
+import { createPlaybackContext } from "./smartRepeat/prepare.ts";
 import { createPlayTracker } from "./playTracker.ts";
 import { canBoostElement, createElementBoost } from "./elementBoost.ts";
 import { API_BASE_URL } from "./api/core.ts";
+import { getBrowserDocument } from "./browserCapabilities.ts";
 
 type AudioSnapshot = {
   isLoading: boolean;
@@ -193,6 +195,10 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
   let muted = false;
   let smartRepeat = false;
   let mix: BlendPlayback | undefined;
+  let blend = false;
+  let mixContext: AudioContext | undefined;
+  let mixContextUnlocked = false;
+  let mixLostInBackground = false;
   let advancing = false;
   let leveling = true;
   let snapshot: AudioSnapshot = IDLE_SNAPSHOT;
@@ -351,7 +357,26 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
     if (current?.playing) smart.update();
   }
 
+  /**
+   * iOS starts an AudioContext only during a tap, and a locked phone gives none. So one context
+   * serves every mix, and the first tap that plays a track unlocks it, even if that track doesn't mix.
+   */
+  function unlockMixContext() {
+    if (!blend || mixContextUnlocked) return;
+    mixContext ??= createPlaybackContext();
+    const context = mixContext;
+    void context.resume().then(
+      () => {
+        mixContextUnlocked = true;
+        if (!mix) void context.suspend();
+      },
+      () => {},
+    );
+  }
+
   function canMix() {
+    if (mixLostInBackground && getBrowserDocument()?.hidden) return false;
+    mixLostInBackground = false;
     return !outputSnapshot.airplayWireless && !outputSnapshot.sinkId && node.playbackRate === 1;
   }
 
@@ -562,7 +587,9 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
   }
 
   function startMix(canTranscode: boolean) {
+    mixContext ??= createPlaybackContext();
     const player = createBlendPlayback(
+      mixContext,
       (position) => trackTime(position, false),
       () => {
         advancing = true;
@@ -571,6 +598,11 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
         } finally {
           advancing = false;
         }
+      },
+      () => {
+        // A call or another app took the output. The element can carry on in the background.
+        mixLostInBackground = getBrowserDocument()?.hidden ?? false;
+        restoreStream();
       },
       canTranscode,
     );
@@ -693,12 +725,16 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
       const canTranscode = options.canTranscode ?? false;
       smart.setTrack(!options.isPreview && isOwnStream(entry.src) ? entry.src : null, canTranscode);
       current = entry;
+      if (entry.wantsPlay) unlockMixContext();
       requestLoudness(entry);
       levelWhenKnown(entry);
       begin(entry, options.transition ?? null, canTranscode);
     },
     checkTransition(src: string | null | undefined) {
       if (mix && mix.next !== undefined && mix.next !== src) restoreStream();
+    },
+    setBlend(enabled: boolean) {
+      blend = enabled;
     },
     setSmartRepeat(enabled: boolean) {
       smartRepeat = enabled;
@@ -731,17 +767,26 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
         lastPlayPromise = Promise.resolve<AudioPlayAttemptResult>("playing");
         return;
       }
+      unlockMixContext();
       current.wantsPlay = true;
       current.loading = !current.loaded;
       if (current.finding) return emit();
       if (mix) {
         const entry = current;
-        lastPlayPromise = mix.play().then(() => {
-          if (current !== entry || !entry.wantsPlay) return "paused" as const;
-          entry.playing = entry.loaded;
-          emit();
-          return "playing" as const;
-        });
+        const player = mix;
+        lastPlayPromise = player.play().then(
+          () => {
+            if (current !== entry || !entry.wantsPlay) return "paused" as const;
+            entry.playing = entry.loaded;
+            emit();
+            return "playing" as const;
+          },
+          () => {
+            if (mix !== player || current !== entry) return "failed" as const;
+            restoreStream();
+            return lastPlayPromise;
+          },
+        );
       } else if (!node.src) return loadStream(current);
       else lastPlayPromise = attemptPlay(current);
       emit();
@@ -840,6 +885,9 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
       clearTimeout(clipTimeout);
       stopLevelingRamp();
       stopMix();
+      void mixContext?.close().catch(() => {});
+      mixContext = undefined;
+      mixContextUnlocked = false;
       smart.setTrack(null);
       discardPreload();
       current?.loudness?.controller.abort();

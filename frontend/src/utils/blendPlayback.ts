@@ -10,7 +10,7 @@ import {
   type MixTrackRef,
 } from "./blendAssets.ts";
 import type { DeckAudio } from "./blendRender.ts";
-import { createPlaybackContext, decodeTrack } from "./smartRepeat/prepare.ts";
+import { decodeTrack } from "./smartRepeat/prepare.ts";
 
 export type { MixTrackRef } from "./blendAssets.ts";
 
@@ -22,6 +22,17 @@ const START_INFO_WAIT_MS = 1500;
 const loadRenderer = () => import("./blendRender.ts");
 
 if (import.meta.env.DEV && typeof window !== "undefined") void loadRenderer();
+
+/** iOS leaves `resume()` pending when it refuses to start audio, so a start has to be bounded. */
+const START_CONTEXT_WAIT_MS = 3000;
+
+async function startContext(context: AudioContext) {
+  await Promise.race([
+    context.resume(),
+    new Promise((done) => setTimeout(done, START_CONTEXT_WAIT_MS)),
+  ]);
+  if (context.state !== "running") throw new Error("The audio output did not start");
+}
 
 /** Leveling gain that may arrive after decoding; `node` is whichever gain node plays the deck. */
 type Leveler = { gain: number; node?: GainNode; ready: Promise<void> };
@@ -46,11 +57,12 @@ type Deck = Decoded & {
 export type BlendPlayback = ReturnType<typeof createBlendPlayback>;
 
 export function createBlendPlayback(
+  context: AudioContext,
   onTime: (time: number) => void,
   onEnd: () => void,
+  onInterrupted: () => void,
   canTranscode = false,
 ) {
-  const context = createPlaybackContext();
   const master = context.createGain();
   master.connect(context.destination);
   const sources = new Set<AudioBufferSourceNode>();
@@ -63,7 +75,10 @@ export function createBlendPlayback(
   let handedOff: Deck | undefined;
   let pendingSeek: number | undefined;
   let paused = false;
+  let wantsPlay = true;
   let epoch = 0;
+  /** A pause can arrive while the context is still starting. */
+  const isWanted = () => wantsPlay;
   const position = () => (current ? Math.max(0, context.currentTime - current.origin) : 0);
 
   function schedule(buffer: AudioBuffer, at: number, offset: number, level?: Leveler, fadeIn = 0) {
@@ -109,10 +124,9 @@ export function createBlendPlayback(
   ): Promise<DeckAudio> {
     const { stems } = info;
     if (!stems) throw new Error("Track has no stems");
-    const [vocals, drums] = await Promise.all([
-      decodeStemWindow(context, stems.vocalsUrl, fromSec, toSec, signal),
-      decodeStemWindow(context, stems.drumsUrl, fromSec, toSec, signal),
-    ]);
+    // One at a time: a decoded stem is as large as the track, and phones kill a page that holds many.
+    const vocals = await decodeStemWindow(context, stems.vocalsUrl, fromSec, toSec, signal);
+    const drums = await decodeStemWindow(context, stems.drumsUrl, fromSec, toSec, signal);
     return {
       buffer: deck.buffer,
       vocals: vocals.buffer,
@@ -133,10 +147,9 @@ export function createBlendPlayback(
     let a: DeckAudio = { buffer: out.buffer };
     let b: DeckAudio = { buffer: inn.buffer };
     if (recipe.usesStems && outInfo && innInfo) {
-      [a, b] = await Promise.all([
-        windowStems(out, outInfo, recipe.outgoingStartSec - 1, recipe.outgoingEndSec + 1, signal),
-        windowStems(inn, innInfo, recipe.incomingStartSec - 2, recipe.incomingEndSec + 1, signal),
-      ]);
+      const { outgoingStartSec, outgoingEndSec, incomingStartSec, incomingEndSec } = recipe;
+      a = await windowStems(out, outInfo, outgoingStartSec - 1, outgoingEndSec + 1, signal);
+      b = await windowStems(inn, innInfo, incomingStartSec - 2, incomingEndSec + 1, signal);
     }
     await Promise.all(
       [out, inn].map((deck) =>
@@ -208,6 +221,10 @@ export function createBlendPlayback(
     pendingSeek = undefined;
     return target;
   }
+
+  context.onstatechange = () => {
+    if (current && !paused && context.state !== "running") onInterrupted();
+  };
 
   const timer = window.setInterval(() => {
     if (!current || paused) return;
@@ -289,12 +306,13 @@ export function createBlendPlayback(
       handedOff = undefined;
       pendingSeek = undefined;
       paused = false;
+      wantsPlay = true;
       if (!keep) {
         stop();
         current = undefined;
         const [track] = await Promise.all([
           reusable ?? decode(src, transition?.current, signal, level, START_INFO_WAIT_MS),
-          context.resume(),
+          startContext(context),
         ]);
         signal.throwIfAborted();
         const start = takeSeek(offset);
@@ -315,12 +333,15 @@ export function createBlendPlayback(
         .catch(() => {});
     },
     pause() {
+      wantsPlay = false;
       paused = true;
       void context.suspend();
     },
     async play() {
-      paused = false;
-      await context.resume();
+      wantsPlay = true;
+      await startContext(context);
+      if (isWanted()) paused = false;
+      else void context.suspend();
     },
     seek(offset: number) {
       if (!current) {
@@ -337,7 +358,9 @@ export function createBlendPlayback(
       task.abort();
       stop();
       window.clearInterval(timer);
-      void context.close().catch(() => {});
+      master.disconnect();
+      context.onstatechange = null;
+      void context.suspend().catch(() => {});
     },
   };
 }

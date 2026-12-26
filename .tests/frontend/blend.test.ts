@@ -43,6 +43,9 @@ test("Blend transition needs Blend on, a full library track pair and a natural a
   }
   assert.deepEqual(mixOptions(state, entry(1, { isPreview: true }), b, false, true, 0), off);
   assert.deepEqual(mixOptions(state, a, entry(2, { isPreview: true }), false, true, 0), off);
+  const set = { durationMs: 15 * 60_000 + 1 };
+  assert.deepEqual(mixOptions(state, entry(1, set), b, false, true, 0), off);
+  assert.deepEqual(mixOptions(state, a, entry(2, set), false, true, 0), off);
   assert.ok(mixOptions({ ...state, repeatMode: "all" }, a, b, false, true, 0).transition);
 });
 

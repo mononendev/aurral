@@ -590,7 +590,7 @@ export function AudioQueueProvider({ children }: { children: ReactNode }) {
   const [autoplayEnabled, setAutoplayState] = useState(() => readFlag(AUTOPLAY_KEY));
   const [levelingEnabled, setLevelingState] = useState(() => readFlag(LEVELING_KEY));
   const [blendStored, setBlendState] = useState(readBlendFlag);
-  const blendAvailable = desktop !== null && hasFeature("automix");
+  const blendAvailable = hasFeature("automix");
   const blendEnabled = blendAvailable && blendStored;
   const blendRef = useRef(blendEnabled);
   const autoplayRef = useRef(autoplayEnabled);
@@ -778,7 +778,8 @@ export function AudioQueueProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     blendRef.current = blendEnabled;
-  }, [blendEnabled]);
+    engine.setBlend(blendEnabled);
+  }, [blendEnabled, engine]);
 
   useEffect(() => {
     const track = trackAt(state, state.currentIndex);

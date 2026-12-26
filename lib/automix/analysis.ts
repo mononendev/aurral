@@ -2,6 +2,9 @@
 
 export const MIX_ANALYZER_VERSION_PATTERN = /^\d+\.\d+\.\d+-(aac|flac)$/;
 
+/** Blend holds whole decoded tracks in memory, so recorded sets and other long files never blend. */
+export const MAX_BLEND_DURATION_MS = 15 * 60_000;
+
 export type MixCandidate = { timeSec: number; beat: number | null; score: number };
 
 export type MixCurves = { hopSec: number; energy: number[]; vocals: number[]; drums: number[] };
