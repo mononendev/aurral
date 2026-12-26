@@ -34,7 +34,7 @@ const fetchAdmin = (route: string) => fetch(`http://127.0.0.1:${address.port}${r
 const VERSION = "1.0.0-aac";
 
 let counter = 0;
-function addTrack() {
+function addTrack(durationMs = 10_000) {
   const name = `mix-${++counter}`;
   const artist = media.upsertLibraryArtist({ identityKey: name, name });
   const album = media.upsertLibraryAlbum({ identityKey: name, artistId: artist.id, title: name });
@@ -48,7 +48,7 @@ function addTrack() {
     format: "flac",
     size: 1000 + counter,
     mtimeMs: 77,
-    durationMs: 10_000,
+    durationMs,
   });
   assert.ok(file);
   return {
@@ -122,6 +122,25 @@ test("jobs list a new media file and reject a bad analyzer version", async () =>
     (await admin.request(`/mix/worker/jobs?analyzerVersion=${VERSION}&limit=51`)).status,
     400,
   );
+});
+
+test("jobs leave out long recordings and put failed files last", async () => {
+  const set = addTrack(15 * 60_000 + 1);
+  const failed = addTrack();
+  const res = await admin.request(`/mix/worker/failures/${failed.fileId}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ analyzerVersion: VERSION, error: "x" }),
+  });
+  assert.equal(res.status, 204);
+  db.prepare("UPDATE library_media_files SET created_at = created_at + 1000 WHERE id = ?").run(
+    failed.fileId,
+  );
+  addTrack();
+  const listed = (await jobs()).map((job) => job.mediaFileId);
+  assert.ok(!listed.includes(set.fileId));
+  assert.ok(listed.length > 1);
+  assert.equal(listed.at(-1), failed.fileId);
 });
 
 test("a track without a stored mix is pending and a missing track is 404", async () => {

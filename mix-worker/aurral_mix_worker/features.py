@@ -94,8 +94,7 @@ def _rms(x: np.ndarray, hop: int) -> np.ndarray:
 def curves(original: np.ndarray, vocals: np.ndarray, drums: np.ndarray, sample_rate: int) -> dict:
     """Stereo (N, 2) inputs -> RMS per 0.5 s hop, normalized by the original's peak RMS."""
     hop = round(HOP_SEC * sample_rate)
-    mono = [s.mean(axis=1).astype(np.float64) for s in (original, vocals, drums)]
-    energy, voc, drm = (_rms(s, hop) for s in mono)
+    energy, voc, drm = (_rms(s.mean(axis=1), hop) for s in (original, vocals, drums))
     peak = float(energy.max()) if len(energy) else 0.0
     scale = 1 / peak if peak > 0 else 0.0
     out = {}

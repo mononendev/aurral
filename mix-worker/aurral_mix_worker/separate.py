@@ -1,13 +1,7 @@
-import logging
+from dataclasses import dataclass
 
 import numpy as np
 import soxr
-
-log = logging.getLogger("aurral_mix_worker")
-
-
-class VramUnavailable(Exception):
-    pass
 
 
 def fit_frames(audio: np.ndarray, frames: int) -> np.ndarray:
@@ -17,36 +11,39 @@ def fit_frames(audio: np.ndarray, frames: int) -> np.ndarray:
     return np.pad(audio, ((0, frames - len(audio)), (0, 0)))
 
 
+@dataclass(frozen=True)
+class Stem:
+    """Separated float32 (N, 2) audio at the model's sample rate."""
+
+    audio: np.ndarray
+    sample_rate: int
+
+    def at(self, sample_rate: int, frames: int) -> np.ndarray:
+        audio = self.audio
+        if self.sample_rate != sample_rate:
+            audio = soxr.resample(audio, self.sample_rate, sample_rate, quality="VHQ")
+        return fit_frames(audio, frames)
+
+
 class StemSeparator:
     def __init__(self, device: str = "cuda") -> None:
         import demucs.api
 
         self._separator = demucs.api.Separator(model="htdemucs", device=device)
 
-    def separate(self, audio: np.ndarray, sample_rate: int) -> tuple[np.ndarray, np.ndarray]:
-        """Returns (vocals, drums) as float32 (N, 2) at `sample_rate`."""
+    def use_short_segments(self) -> None:
+        """Slower, but needs less VRAM."""
+        self._separator.update_parameter(segment=4)
+
+    def separate(self, audio: np.ndarray, sample_rate: int) -> tuple[Stem, Stem]:
+        """Returns (vocals, drums)."""
         import torch
 
-        frames = len(audio)
         tensor = torch.from_numpy(np.ascontiguousarray(audio.T))
-        try:
-            stems = self._run(tensor, sample_rate)
-        except torch.cuda.OutOfMemoryError:
-            torch.cuda.empty_cache()
-            self._separator.update_parameter(segment=4)
-            try:
-                stems = self._run(tensor, sample_rate)
-            except torch.cuda.OutOfMemoryError as error:
-                raise VramUnavailable from error
-        return tuple(self._back(stems[name], sample_rate, frames) for name in ("vocals", "drums"))
-
-    def _run(self, tensor, sample_rate: int) -> dict:
         _, stems = self._separator.separate_tensor(tensor, sample_rate)
-        return stems
-
-    def _back(self, stem, sample_rate: int, frames: int) -> np.ndarray:
-        out = stem.detach().cpu().numpy().T
         model_rate = int(self._separator.samplerate)
-        if model_rate != sample_rate:
-            out = soxr.resample(out, model_rate, sample_rate, quality="VHQ")
-        return fit_frames(np.ascontiguousarray(out, dtype=np.float32), frames)
+        # Demucs returns views into one tensor of all four stems, so copy out the two that are needed.
+        vocals, drums = (
+            np.array(stems[name].detach().cpu().numpy().T, dtype=np.float32, order="C") for name in ("vocals", "drums")
+        )
+        return Stem(vocals, model_rate), Stem(drums, model_rate)
