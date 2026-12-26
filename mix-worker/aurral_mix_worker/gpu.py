@@ -17,42 +17,49 @@ class VramUnavailable(Exception):
     pass
 
 
-def is_gpu_error(error: RuntimeError) -> bool:
-    """A full card also fails in CUBLAS and cuFFT, which raise a plain RuntimeError."""
+def is_full_card(error: RuntimeError) -> bool:
+    """A full card also fails inside CUBLAS, cuDNN and cuFFT, which raise a plain RuntimeError."""
     text = str(error)
-    return any(name in text for name in ("CUDA", "CUBLAS", "cuFFT"))
+    return "out of memory" in text or "ALLOC_FAILED" in text
 
 
 class Gpu:
     """The two GPU models. Every call waits while other programs fill the card."""
 
-    def __init__(self) -> None:
-        self._separator = StemSeparator("cuda")
+    def __init__(self, stop_at: float) -> None:
+        self._stop_at = stop_at
         self._short_segments = False
+        self._separator = self._with_vram(lambda: StemSeparator("cuda"))
         self._tracker = self._with_vram(lambda: BeatTracker("cuda"))
 
     def analyze(self, audio: np.ndarray, sample_rate: int) -> tuple[Stem, Stem, np.ndarray, np.ndarray]:
         """Returns (vocals, drums, beat times, downbeat times) for float32 (N, 2) audio."""
-        vocals, drums = self._with_vram(lambda: self._separator.separate(audio, sample_rate))
+        vocals, drums = self._with_vram(lambda: self._separator.separate(audio, sample_rate), self._shorten_segments)
         beats, downbeats = self._with_vram(lambda: self._tracker.track(audio, sample_rate))
         return vocals, drums, beats, downbeats
 
-    def _with_vram(self, call):
+    def _shorten_segments(self) -> bool:
+        """Lowers the VRAM need. Returns False when that already happened."""
+        if self._short_segments:
+            return False
+        self._separator.use_short_segments()
+        self._short_segments = True
+        return True
+
+    def _with_vram(self, call, need_less=lambda: False):
         import torch
 
-        give_up_at = time.monotonic() + WAIT_LIMIT_SECONDS
+        give_up_at = min(time.monotonic() + WAIT_LIMIT_SECONDS, self._stop_at)
         while True:
             try:
                 return call()
             except RuntimeError as error:
-                if not is_gpu_error(error):
+                if not is_full_card(error):
                     raise
                 log.warning("The GPU has no room: %s", str(error).splitlines()[0])
             # Outside the handler: until it ends, the traceback keeps the failed call's tensors alive.
             torch.cuda.empty_cache()
-            if not self._short_segments:
-                self._separator.use_short_segments()
-                self._short_segments = True
+            if need_less():
                 continue
             if time.monotonic() + WAIT_STEP_SECONDS > give_up_at:
                 raise VramUnavailable

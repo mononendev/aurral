@@ -77,12 +77,16 @@ class AurralApi:
         ]
 
     @ride_out_outage
-    def download(self, source_url: str, dest: Path) -> None:
+    def download(self, source_url: str, dest: Path) -> bool:
+        """Returns False when the file went away."""
         with self._client.stream("GET", source_url) as response:
+            if response.status_code == 404:
+                return False
             response.raise_for_status()
             with dest.open("wb") as out:
                 for chunk in response.iter_bytes(1 << 20):
                     out.write(chunk)
+        return True
 
     @ride_out_outage
     def upload(
