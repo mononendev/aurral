@@ -1926,6 +1926,299 @@ const queueLoudnessMeasurements: Migration = (db) => {
   `);
 };
 
+const storeLibraryCatalogGenres: Migration = (db) => {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS library_catalog_genres (
+      entity_kind TEXT NOT NULL CHECK (entity_kind IN ('artist', 'album')),
+      mbid TEXT NOT NULL,
+      genres_json TEXT NOT NULL DEFAULT '[]',
+      status TEXT NOT NULL DEFAULT 'ok' CHECK (status IN ('ok', 'empty', 'not_found')),
+      policy_version INTEGER NOT NULL DEFAULT 1,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (entity_kind, mbid)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS idx_library_albums_release_group_mbid_lower
+      ON library_albums (lower(release_group_mbid))
+      WHERE release_group_mbid IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_library_artists_mbid_lower
+      ON library_artists (lower(mbid))
+      WHERE mbid IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_library_tracks_artist_mbid
+      ON library_tracks (lower(artist_mbid))
+      WHERE artist_mbid IS NOT NULL;
+  `);
+};
+
+const recordPlaylistTrackAddedAt: Migration = (db) => {
+  if (
+    !db.prepare("SELECT 1 FROM pragma_table_info('playlist_tracks') WHERE name = 'added_at'").get()
+  )
+    db.exec("ALTER TABLE playlist_tracks ADD COLUMN added_at INTEGER");
+};
+
+const scheduleSupporterPrompt: Migration = (db) => {
+  if (
+    db.prepare("SELECT 1 FROM pragma_table_info('users') WHERE name = 'supporter_prompt_at'").get()
+  )
+    return;
+  db.exec("ALTER TABLE users ADD COLUMN supporter_prompt_at INTEGER");
+  db.prepare("UPDATE users SET supporter_prompt_at = ?").run(Date.now() + 14 * 86_400_000);
+};
+
+const scopeTrackMonitoringToAlbum: Migration = (db) => {
+  if (
+    db
+      .prepare("SELECT 1 FROM pragma_table_info('library_album_tracks') WHERE name = 'monitored'")
+      .get()
+  ) {
+    return;
+  }
+  db.exec(`
+    ALTER TABLE library_album_tracks ADD COLUMN monitored INTEGER NOT NULL DEFAULT 1;
+    UPDATE library_album_tracks
+    SET monitored = COALESCE(
+      (SELECT monitored FROM library_tracks WHERE library_tracks.id = library_album_tracks.track_id),
+      1
+    );
+  `);
+};
+
+const indexSubsonicPlayAndTrackCounts: Migration = (db) => {
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_play_events_user_track_id
+      ON play_events (user_id, track_id);
+    CREATE INDEX IF NOT EXISTS idx_play_events_user_track_mbid
+      ON play_events (user_id, track_mbid)
+      WHERE track_mbid IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_library_media_files_available_track
+      ON library_media_files (track_id, album_id)
+      WHERE available = 1;
+  `);
+};
+
+const scopePluginDevKeys: Migration = (db) => {
+  if (db.prepare("SELECT 1 FROM pragma_table_info('plugin_dev_keys') WHERE name = 'scope'").get()) {
+    return;
+  }
+  db.exec("ALTER TABLE plugin_dev_keys ADD COLUMN scope TEXT NOT NULL DEFAULT 'plugins'");
+};
+
+const indexLibraryTrackPerformers: Migration = (db) => {
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_library_tracks_artist_name
+      ON library_tracks (artist_name COLLATE NOCASE)
+      WHERE artist_name IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS library_track_artists (
+      artist_mbid TEXT NOT NULL,
+      track_id INTEGER NOT NULL,
+      PRIMARY KEY (artist_mbid, track_id),
+      FOREIGN KEY (track_id) REFERENCES library_tracks(id) ON DELETE CASCADE
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS idx_library_track_artists_track_id
+      ON library_track_artists (track_id);
+    INSERT OR IGNORE INTO library_track_artists (artist_mbid, track_id)
+    SELECT lower(trim(entry.value)), track.id
+    FROM library_tracks AS track
+    JOIN json_each(
+      CASE
+        WHEN track.artist_mbids_json IS NOT NULL AND json_valid(track.artist_mbids_json)
+          THEN track.artist_mbids_json
+        WHEN track.artist_mbid IS NOT NULL
+          THEN json_array(track.artist_mbid)
+        ELSE '[]'
+      END
+    ) AS entry
+    WHERE entry.value IS NOT NULL AND trim(entry.value) <> '';
+    CREATE TRIGGER IF NOT EXISTS library_track_artists_after_insert
+      AFTER INSERT ON library_tracks
+      WHEN NEW.artist_mbid IS NOT NULL OR NEW.artist_mbids_json IS NOT NULL
+      BEGIN
+        INSERT OR IGNORE INTO library_track_artists (artist_mbid, track_id)
+        SELECT lower(trim(entry.value)), NEW.id
+        FROM json_each(
+          CASE
+            WHEN NEW.artist_mbids_json IS NOT NULL AND json_valid(NEW.artist_mbids_json)
+              THEN NEW.artist_mbids_json
+            WHEN NEW.artist_mbid IS NOT NULL
+              THEN json_array(NEW.artist_mbid)
+            ELSE '[]'
+          END
+        ) AS entry
+        WHERE entry.value IS NOT NULL AND trim(entry.value) <> '';
+      END;
+    CREATE TRIGGER IF NOT EXISTS library_track_artists_after_update
+      AFTER UPDATE OF artist_mbid, artist_mbids_json ON library_tracks
+      BEGIN
+        DELETE FROM library_track_artists WHERE track_id = OLD.id;
+        INSERT OR IGNORE INTO library_track_artists (artist_mbid, track_id)
+        SELECT lower(trim(entry.value)), NEW.id
+        FROM json_each(
+          CASE
+            WHEN NEW.artist_mbids_json IS NOT NULL AND json_valid(NEW.artist_mbids_json)
+              THEN NEW.artist_mbids_json
+            WHEN NEW.artist_mbid IS NOT NULL
+              THEN json_array(NEW.artist_mbid)
+            ELSE '[]'
+          END
+        ) AS entry
+        WHERE entry.value IS NOT NULL AND trim(entry.value) <> '';
+      END;
+    CREATE TRIGGER IF NOT EXISTS library_track_artists_after_delete
+      AFTER DELETE ON library_tracks
+      BEGIN
+        DELETE FROM library_track_artists WHERE track_id = OLD.id;
+      END;
+  `);
+};
+
+const unwatchUnrequestedAlbumMissingTracks: Migration = (db) => {
+  db.exec(`
+    UPDATE library_albums
+    SET metadata_json = json_remove(metadata_json, '$.trackListComplete')
+    WHERE json_valid(metadata_json)
+      AND json_type(metadata_json, '$.trackListComplete') IS NOT NULL
+      AND COALESCE(json_extract(metadata_json, '$.trackListComplete'), 0) = 1
+      AND json_extract(metadata_json, '$.librarySource') IS NULL
+      AND COALESCE(json_extract(metadata_json, '$.monitored'), 0) != 1
+      AND NOT EXISTS (
+        SELECT 1 FROM library_management AS management
+        WHERE management.entity_kind = 'album'
+          AND management.entity_id = library_albums.id
+          AND management.monitor_mode IS NOT NULL
+      );
+
+    UPDATE library_album_tracks
+    SET monitored = 0
+    WHERE monitored = 1
+      AND album_id IN (
+        SELECT album.id
+        FROM library_albums AS album
+        WHERE NOT (
+          EXISTS (
+            SELECT 1 FROM library_management AS monitor
+            WHERE monitor.entity_kind = 'album'
+              AND monitor.entity_id = album.id
+              AND COALESCE(monitor.monitor_mode, '') <> 'unmonitored'
+          )
+          AND CASE WHEN json_valid(album.metadata_json)
+            THEN COALESCE(json_extract(album.metadata_json, '$.monitored') = 1, 0)
+            ELSE 0 END
+        )
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM library_media_files AS media
+        WHERE media.track_id = library_album_tracks.track_id
+          AND (media.album_id = library_album_tracks.album_id OR media.album_id IS NULL)
+          AND media.available = 1
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM download_jobs AS job
+        JOIN library_tracks AS track ON track.id = library_album_tracks.track_id
+        JOIN library_albums AS album ON album.id = library_album_tracks.album_id
+        WHERE job.owner_type = 'library'
+          AND job.status IN ('pending', 'downloading', 'failed', 'blocked')
+          AND (job.cause = 'request' OR (job.cause = 'missing' AND job.request_group_id IS NULL))
+          AND (
+            (job.track_mbid IS NOT NULL AND lower(track.mbid) = lower(job.track_mbid))
+            OR (job.track_mbid IS NULL AND lower(job.track_name) = lower(track.title))
+          )
+          AND (
+            job.album_mbid IS NULL
+            OR lower(job.album_mbid) IN (
+              lower(COALESCE(album.release_group_mbid, '')),
+              lower(COALESCE(album.mbid, ''))
+            )
+          )
+      );
+
+    DELETE FROM download_jobs
+    WHERE owner_type = 'library'
+      AND status = 'pending'
+      AND cause = 'missing'
+      AND request_group_id IS NOT NULL
+      AND album_mbid IS NOT NULL
+      AND download_client_id IS NULL
+      AND staging_path IS NULL
+      AND final_path IS NULL
+      AND held_for_review IS NULL
+      AND EXISTS (
+        SELECT 1 FROM library_albums AS album
+        WHERE lower(download_jobs.album_mbid) IN (
+            lower(COALESCE(album.release_group_mbid, '')),
+            lower(COALESCE(album.mbid, ''))
+          )
+          AND NOT (
+            EXISTS (
+              SELECT 1 FROM library_management AS monitor
+              WHERE monitor.entity_kind = 'album'
+                AND monitor.entity_id = album.id
+                AND COALESCE(monitor.monitor_mode, '') <> 'unmonitored'
+            )
+            AND CASE WHEN json_valid(album.metadata_json)
+              THEN COALESCE(json_extract(album.metadata_json, '$.monitored') = 1, 0)
+              ELSE 0 END
+          )
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM library_album_tracks AS watched_link
+        JOIN library_tracks AS track ON track.id = watched_link.track_id
+        JOIN library_albums AS album ON album.id = watched_link.album_id
+        WHERE watched_link.monitored = 1
+          AND lower(download_jobs.album_mbid) IN (
+            lower(COALESCE(album.release_group_mbid, '')),
+            lower(COALESCE(album.mbid, ''))
+          )
+          AND (
+            (download_jobs.track_mbid IS NOT NULL AND lower(track.mbid) = lower(download_jobs.track_mbid))
+            OR (download_jobs.track_mbid IS NULL AND lower(download_jobs.track_name) = lower(track.title))
+          )
+      );
+
+    UPDATE download_jobs
+    SET request_group_id = NULL
+    WHERE owner_type = 'library'
+      AND request_kind = 'track'
+      AND cause = 'request'
+      AND request_group_id IS NOT NULL
+      AND album_mbid IS NOT NULL
+      AND NOT EXISTS (
+        SELECT 1 FROM library_albums AS album
+        WHERE lower(download_jobs.album_mbid) IN (
+            lower(COALESCE(album.release_group_mbid, '')),
+            lower(COALESCE(album.mbid, ''))
+          )
+          AND (
+            CASE WHEN json_valid(album.metadata_json)
+              THEN json_extract(album.metadata_json, '$.librarySource') IS NOT NULL
+                OR COALESCE(json_extract(album.metadata_json, '$.trackListComplete'), 0) = 1
+              ELSE 0 END
+            OR EXISTS (
+              SELECT 1 FROM library_management AS owner
+              WHERE owner.entity_kind = 'album'
+                AND owner.entity_id = album.id
+                AND owner.monitor_mode IS NOT NULL
+            )
+          )
+      );
+  `);
+};
+
+const separateExplicitRejections: Migration = (db) => {
+  const hasColumn = db
+    .prepare("SELECT 1 FROM pragma_table_info('rejected_download_sources') WHERE name = 'explicit'")
+    .get();
+  if (!hasColumn)
+    db.exec("ALTER TABLE rejected_download_sources ADD COLUMN explicit INTEGER NOT NULL DEFAULT 0");
+};
+
+const markSongsSavedToAlbums: Migration = (db) => {
+  const hasColumn = db
+    .prepare("SELECT 1 FROM pragma_table_info('library_album_tracks') WHERE name = 'saved'")
+    .get();
+  if (!hasColumn)
+    db.exec("ALTER TABLE library_album_tracks ADD COLUMN saved INTEGER NOT NULL DEFAULT 0");
+};
+
 export const migrations: Migration[] = [
   createAurral3Schema,
   indexFinishedDownloadNames,
@@ -2009,6 +2302,16 @@ export const migrations: Migration[] = [
   rememberEditorialImpressions,
   addPluginUserTables,
   queueLoudnessMeasurements,
+  storeLibraryCatalogGenres,
+  recordPlaylistTrackAddedAt,
+  scheduleSupporterPrompt,
+  scopeTrackMonitoringToAlbum,
+  indexSubsonicPlayAndTrackCounts,
+  scopePluginDevKeys,
+  indexLibraryTrackPerformers,
+  unwatchUnrequestedAlbumMissingTracks,
+  separateExplicitRejections,
+  markSongsSavedToAlbums,
 ];
 
 export function migrate(db: Database.Database, steps: readonly Migration[] = migrations) {

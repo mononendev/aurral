@@ -1,4 +1,4 @@
-import { playbackSignal, setPlaybackActive } from "./playbackActivity.ts";
+import { setPlaybackActive } from "./playbackActivity.ts";
 import { MEDIA_WORKER_GROUP, WORKER_GROUPS } from "./jobs/groups.ts";
 import { logger, safeLogDiagnostic, startLogSink } from "./logger.ts";
 import { recordUpstreamRequests } from "./metrics.ts";
@@ -86,6 +86,8 @@ async function executeMediaWorkerCommand(method: string, args: unknown[]) {
   return result;
 }
 
+const READ_ONLY_OWNER_COMMANDS = new Set(["hasActiveLocalReplacement"]);
+
 async function executeDownloadOwnerCommand(method: string, args: unknown[]) {
   if (method.startsWith("media:")) {
     throw new Error(`Media commands must run in the media worker: ${method}`);
@@ -97,7 +99,7 @@ async function executeDownloadOwnerCommand(method: string, args: unknown[]) {
   if (!isOwnKey(downloadOwnerCommands, method)) {
     throw new Error("Unsupported download worker command");
   }
-  invalidateFlowPlaylistConfigCache();
+  if (!READ_ONLY_OWNER_COMMANDS.has(method)) invalidateFlowPlaylistConfigCache();
   const result: unknown = await Reflect.apply(downloadOwnerCommands[method], undefined, args);
   return result;
 }
@@ -141,7 +143,9 @@ async function handleWorkerCommand(
       ? await executeMediaWorkerCommand(method, args)
       : await executeDownloadOwnerCommand(method, args);
     if (!process.connected) return;
-    if (!isMediaWorker) sendToSupervisor({ type: "playlists-changed" });
+    if (!isMediaWorker && !READ_ONLY_OWNER_COMMANDS.has(method)) {
+      sendToSupervisor({ type: "playlists-changed" });
+    }
     sendToSupervisor({ type: "download-owner-response", requestId, result });
   } catch (error) {
     reportWorkerCommandFailure(requestId, method, error);
@@ -169,8 +173,7 @@ function isBusy() {
 
 function shouldKeepYtdlpWarm() {
   if (hasConfiguredIdleStop || isMediaWorker || !runtime) return false;
-  if (runtime.isYtdlpWarmActive()) return true;
-  return playbackSignal().aborted && runtime.hasLiveYtdlpWorker();
+  return runtime.isYtdlpWarmActive();
 }
 
 function isIdle() {
@@ -184,10 +187,12 @@ process.on("message", (received) => {
   if (received.type === "playback") setPlaybackActive(received.active);
   if (received.type === "shutdown") void stop();
   if (received.type === "download-owner-command") {
+    const readOnly =
+      typeof received.method === "string" && READ_ONLY_OWNER_COMMANDS.has(received.method);
     ownerCommandsInFlight += 1;
     void handleWorkerCommand(received).finally(() => {
       ownerCommandsInFlight -= 1;
-      lastOwnerCommandAt = Date.now();
+      if (!readOnly) lastOwnerCommandAt = Date.now();
     });
   }
   if (received.type === "queue-wake") runtime?.wakeQueuedBackgroundWork();

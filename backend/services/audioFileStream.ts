@@ -33,8 +33,9 @@ export async function sendAudioFile(
   res: ServerResponse,
   filePath: string,
   loudnessPath = filePath,
+  { includeLoudness = true }: { includeLoudness?: boolean } = {},
 ) {
-  if (req.method === "HEAD") {
+  if (includeLoudness && req.method === "HEAD") {
     const loudness = await fileLoudness(loudnessPath);
     if (loudness) {
       res.setHeader("X-Aurral-Loudness", loudness.lufs.toFixed(1));

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useState, useEffect, useRef } from "react";
+import { lazy, Suspense, useState, useRef } from "react";
 import { Link, useLocation } from "react-router";
 import { SettingsLink } from "../navigation/settingsRoute";
 import { BellRinging, User, Users, Heart, LogOut, ExternalLink, GitHub, Settings } from "./icons";
@@ -6,15 +6,60 @@ import { useAuth } from "../contexts/AuthContext";
 import { useHasFriendRequests } from "../hooks/useFriends";
 import { useMyProfileLink } from "../hooks/useMyProfileLink.ts";
 import { useWrappedSeason } from "../hooks/useWrapped.ts";
+import { useSupporter } from "../hooks/useSupporter.ts";
 import { useStorageHealth } from "../hooks/useStorageHealth";
 import { useAfterPaint } from "../hooks/useAfterPaint.ts";
 import TooltipButton from "./TooltipButton";
+import { PopupBackdrop } from "./PopupBackdrop";
 import { serverMenuItems } from "./serverMenuItems";
 import { HOSTED } from "../utils/server.ts";
 
 const FriendsDialog = lazy(() =>
   import("./PlayerFriends").then((module) => ({ default: module.FriendsDialog })),
 );
+
+function SupporterItem({ onClose }: { onClose: () => void }) {
+  const { user } = useAuth();
+  const { data, isLoading } = useSupporter();
+  if (isLoading)
+    return (
+      <span className="app-profile-menu__item" aria-hidden="true">
+        &nbsp;
+      </span>
+    );
+  if (!data?.supporter)
+    return (
+      <a
+        href="https://docs.aurral.org/sponsorship/"
+        target="_blank"
+        rel="noopener noreferrer"
+        role="menuitem"
+        className="app-profile-menu__item"
+        onClick={onClose}
+      >
+        <Heart className="app-profile-menu__item-icon" />
+        <span>Donate</span>
+        <ExternalLink className="app-profile-menu__item-external" />
+      </a>
+    );
+
+  const label = (
+    <>
+      <span aria-hidden="true" className="app-profile-menu__record" />
+      Aurral Supporter
+    </>
+  );
+  const className = "app-profile-menu__item app-profile-menu__item--supporter";
+  return user?.role === "admin" ? (
+    <SettingsLink to="system" group="About" className={className} role="menuitem" onClick={onClose}>
+      {label}
+    </SettingsLink>
+  ) : (
+    <span className={className} role="menuitem" aria-disabled="true">
+      {label}
+    </span>
+  );
+}
 
 function UserProfileDropdown({
   wrappedFrom,
@@ -112,18 +157,7 @@ function UserProfileDropdown({
           </SettingsLink>
         </li>
         <li role="none">
-          <a
-            href="https://docs.aurral.org/sponsorship/"
-            target="_blank"
-            rel="noopener noreferrer"
-            role="menuitem"
-            className="app-profile-menu__item"
-            onClick={onClose}
-          >
-            <Heart className="app-profile-menu__item-icon" />
-            <span>Donate</span>
-            <ExternalLink className="app-profile-menu__item-external" />
-          </a>
+          <SupporterItem onClose={onClose} />
         </li>
         <li role="none">
           <a
@@ -178,37 +212,12 @@ function UserProfileMenu() {
   const location = useLocation();
   const [open, setOpen] = useState<"menu" | "friends" | null>(null);
   const menuOpen = open === "menu";
-  const menuRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const { authRequired, canLogOut, logout } = useAuth();
   const afterPaint = useAfterPaint();
   const wrappedSeason = useWrappedSeason();
   const profileLink = useMyProfileLink(menuOpen);
   const { hasStorageFailure, hasRequests, label } = useProfileAlerts(afterPaint || menuOpen);
-
-  useEffect(() => {
-    if (!menuOpen) return undefined;
-    const handleClickOutside = (event: MouseEvent) => {
-      if (
-        menuRef.current &&
-        !menuRef.current.contains(event.target instanceof Node ? event.target : null)
-      ) {
-        setOpen(null);
-      }
-    };
-    const handleEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setOpen(null);
-        triggerRef.current?.focus();
-      }
-    };
-    document.addEventListener("mousedown", handleClickOutside);
-    document.addEventListener("keydown", handleEscape);
-    return () => {
-      document.removeEventListener("mousedown", handleClickOutside);
-      document.removeEventListener("keydown", handleEscape);
-    };
-  }, [menuOpen]);
 
   const closeMenu = () => setOpen(null);
   const openRequests = () => {
@@ -217,7 +226,7 @@ function UserProfileMenu() {
   };
 
   return (
-    <div ref={menuRef} className="app-profile-menu">
+    <div className="app-profile-menu">
       <TooltipButton
         ref={triggerRef}
         label={label}
@@ -236,16 +245,19 @@ function UserProfileMenu() {
       </TooltipButton>
 
       {menuOpen && (
-        <UserProfileDropdown
-          wrappedFrom={`${location.pathname}${location.search}${location.hash}`}
-          wrappedSeason={Boolean(wrappedSeason)}
-          profileLink={profileLink}
-          onFriendRequests={hasRequests ? openRequests : undefined}
-          hasStorageFailure={hasStorageFailure}
-          showLogout={authRequired && canLogOut}
-          onClose={closeMenu}
-          onLogout={logout}
-        />
+        <>
+          <PopupBackdrop onClose={closeMenu} returnFocusTo={triggerRef} />
+          <UserProfileDropdown
+            wrappedFrom={`${location.pathname}${location.search}${location.hash}`}
+            wrappedSeason={Boolean(wrappedSeason)}
+            profileLink={profileLink}
+            onFriendRequests={hasRequests ? openRequests : undefined}
+            hasStorageFailure={hasStorageFailure}
+            showLogout={authRequired && canLogOut}
+            onClose={closeMenu}
+            onLogout={logout}
+          />
+        </>
       )}
       {open === "friends" && (
         <Suspense fallback={null}>

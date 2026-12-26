@@ -1,10 +1,12 @@
+import { GUEST } from "../utils/server.ts";
 import { favoriteActionLabel } from "./FavoriteButton";
-import { useMemo, useState } from "react";
+import { useMemo, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { Link } from "react-router";
 import PlayerSubtitle from "./PlayerSubtitle";
 import { skipToken, useQuery } from "@tanstack/react-query";
 import { parseResponse } from "hono/client";
 import ArtworkImage from "./ArtworkImage";
+import { usePlayerContextMenu } from "./PlayerContextMenu";
 import PlayerOriginLink from "./PlayerOriginLink";
 import TooltipButton from "./TooltipButton";
 import { Heart, Music, Play, Radio, Share } from "./icons";
@@ -46,10 +48,16 @@ function lyricStateClass(synced: boolean, index: number, active: number) {
   return "";
 }
 
-function NowPlayingArtwork({ src }: { src?: string | null }) {
+function NowPlayingArtwork({
+  src,
+  onContextMenu,
+}: {
+  src?: string | null;
+  onContextMenu?: (event: ReactMouseEvent<HTMLElement>) => void;
+}) {
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   return (
-    <PlayerOriginLink className="player-now__art" cover>
+    <PlayerOriginLink className="player-now__art" cover onContextMenu={onContextMenu}>
       {src && src !== failedSrc ? (
         <ArtworkImage
           src={src}
@@ -73,22 +81,28 @@ function TrackHero({
   artistPath,
   onStartRadio,
   onShareTrack,
+  onCoverContextMenu,
+  onTrackContextMenu,
+  onArtistContextMenu,
 }: {
   track: QueueEntry;
   artistLabel: string;
   artistPath: string;
   onStartRadio: () => void;
   onShareTrack: () => void;
+  onCoverContextMenu: (event: ReactMouseEvent<HTMLElement>) => void;
+  onTrackContextMenu: (event: ReactMouseEvent<HTMLElement>) => void;
+  onArtistContextMenu: (event: ReactMouseEvent<HTMLElement>) => void;
 }) {
   const favorite = usePlayerFavorite(track);
   const canShareTrack = Boolean(track.title && artistLabel);
 
   return (
     <div className="player-now__hero">
-      <NowPlayingArtwork src={track.artwork} />
+      <NowPlayingArtwork src={track.artwork} onContextMenu={onCoverContextMenu} />
       <div className="player-now__track-row">
         <div className="player-now__track-meta">
-          <h2 className="player-now__track-title">
+          <h2 className="player-now__track-title" onContextMenu={onTrackContextMenu}>
             <PlayerOriginLink className="global-player__link">
               {track.title || "Track"}
             </PlayerOriginLink>
@@ -98,6 +112,7 @@ function TrackHero({
             isPreview={track.isPreview}
             artistLabel={artistLabel}
             artistPath={artistPath}
+            onArtistContextMenu={onArtistContextMenu}
           />
         </div>
         <div className="player-now__track-icons">
@@ -232,6 +247,7 @@ function AboutArtistCard({
   bio,
   tags,
   onStartRadio,
+  onArtistContextMenu,
 }: {
   artistName: string;
   artistPath: string;
@@ -239,14 +255,24 @@ function AboutArtistCard({
   bio: string;
   tags: { key: string; name: string }[];
   onStartRadio: () => void;
+  onArtistContextMenu: (event: ReactMouseEvent<HTMLElement>) => void;
 }) {
   const [failedBanner, setFailedBanner] = useState<string | null>(null);
   const bannerSrc = artistImage && artistImage !== failedBanner ? artistImage : null;
 
   if (!artistName && !bio && !bannerSrc) return null;
 
+  const handleContextMenu = (event: ReactMouseEvent<HTMLElement>) => {
+    if (event.target instanceof Element && event.target.closest(".player-now__tag, button")) return;
+    onArtistContextMenu(event);
+  };
+
   return (
-    <section className="player-now__card player-now__card--flush" aria-label="About the artist">
+    <section
+      className="player-now__card player-now__card--flush"
+      aria-label="About the artist"
+      onContextMenu={handleContextMenu}
+    >
       {bannerSrc ? (
         <div className="player-now__artist-banner">
           <ArtworkImage
@@ -273,14 +299,16 @@ function AboutArtistCard({
               Artist page
             </Link>
           ) : null}
-          <button
-            type="button"
-            className="btn btn-secondary player-now__action"
-            onClick={onStartRadio}
-          >
-            <Radio aria-hidden="true" />
-            <span>Start radio</span>
-          </button>
+          {!GUEST && (
+            <button
+              type="button"
+              className="btn btn-secondary player-now__action"
+              onClick={onStartRadio}
+            >
+              <Radio aria-hidden="true" />
+              <span>Start radio</span>
+            </button>
+          )}
         </div>
       </div>
     </section>
@@ -464,6 +492,7 @@ export default function PlayerNowPlaying({
   const sharePlain = useShareAction();
   const shareLibrary = useLibraryShareAction();
   const videosEnabled = useArtistVideos();
+  const contextMenu = usePlayerContextMenu(track);
 
   const artistMbid = String(track.artistMbid ?? "").trim();
   const artistLabel = track.artist || "";
@@ -504,13 +533,18 @@ export default function PlayerNowPlaying({
         artistPath={artistPath}
         onStartRadio={handleStartRadio}
         onShareTrack={handleShareTrack}
+        onCoverContextMenu={contextMenu.onCoverContextMenu}
+        onTrackContextMenu={contextMenu.onTrackContextMenu}
+        onArtistContextMenu={contextMenu.onArtistContextMenu}
       />
 
-      <LyricsPreviewCard
-        key={`lyrics-${track.entryId}`}
-        track={track}
-        onExpand={() => onSelectView("lyrics")}
-      />
+      {!GUEST && (
+        <LyricsPreviewCard
+          key={`lyrics-${track.entryId}`}
+          track={track}
+          onExpand={() => onSelectView("lyrics")}
+        />
+      )}
 
       <AboutArtistCard
         key={`artist-${artistMbid || artistLabel}`}
@@ -520,6 +554,7 @@ export default function PlayerNowPlaying({
         bio={artist.bio}
         tags={artist.tags}
         onStartRadio={handleStartRadio}
+        onArtistContextMenu={contextMenu.onArtistContextMenu}
       />
 
       {videosEnabled && artist.hasValidMbid && artistLabel ? (
@@ -531,6 +566,8 @@ export default function PlayerNowPlaying({
           channelId={artist.youtubeChannelId}
         />
       ) : null}
+
+      {contextMenu.menu}
     </div>
   );
 }

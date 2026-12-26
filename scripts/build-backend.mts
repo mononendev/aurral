@@ -38,6 +38,7 @@ await build({
           "profileAnalyzer.ts",
         ),
         pluginRunner: path.join(repoRoot, "backend", "services", "plugins", "pluginRunner.ts"),
+        databaseCompactor: path.join(repoRoot, "backend", "services", "databaseCompactor.ts"),
       },
       external: (id) => !id.startsWith(".") && !path.isAbsolute(id),
       output: {
@@ -52,7 +53,6 @@ await build({
 });
 
 for (const asset of [
-  ["backend", "services", "musicbrainzGenres.txt"],
   ["backend", "services", "plugins", "plugin-api.md"],
   ["backend", "services", "plugins", "aurral-plugin.d.ts"],
 ] as const) {

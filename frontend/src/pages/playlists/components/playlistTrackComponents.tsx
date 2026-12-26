@@ -25,6 +25,7 @@ import { useSearchParams } from "react-router";
 import { useAudioQueue } from "../../../contexts/audioQueueContext";
 import { findPlaybackTrack, normalizePlaylistQueueTrack } from "../../../utils/audioQueue";
 import { groupMenuItems, type LibraryMenuItem } from "../../../components/LibraryItemMenu";
+import { useDeviceDownload } from "../../../hooks/useDeviceDownload";
 import { useShareMenuItem } from "../../../hooks/useShareAction";
 import { playlistMenuItems, trackMenuItems } from "../../../components/TrackActions";
 import { usePluginActions } from "../../../hooks/usePluginActions";
@@ -40,6 +41,7 @@ import { useTrackPlayback } from "../../../hooks/useTrackPlayback";
 import { useQueueTrackActions } from "../../../hooks/useQueueTrackActions";
 import {
   canPlayTrack,
+  flowLibraryFile,
   playlistQueue,
   getTrackAvailability,
   getTrackSearchAction,
@@ -218,12 +220,14 @@ function buildPlaylistTrackCurateItems<T extends PlaylistPanelTrack>(
   playlistMenuProps: PlaylistTrackMenuProps<T> | null,
   share: ReturnType<typeof useShareMenuItem>,
   tasteItem: ReturnType<typeof useTasteMenuItem>,
+  trackDownloadMenuItem: ReturnType<typeof useDeviceDownload>["trackDownloadMenuItem"],
 ) {
   return [
     ...trackMenuItems({
       track: props.track,
       share,
       tasteItem,
+      trackDownloadMenuItem,
       picker: playlistMenuProps,
       artistLink: props.artistLink,
       albumLink: props.albumLink,
@@ -249,9 +253,16 @@ function PlaylistTrackKebabMenu<T extends PlaylistPanelTrack>(
   const pluginItems = usePluginActions();
   const share = useShareMenuItem();
   const tasteItem = useTasteMenuItem();
+  const { trackDownloadMenuItem } = useDeviceDownload();
   const trackId = props.track.libraryTrackId;
   const manageItems = buildPlaylistTrackManageItems(props);
-  const curateItems = buildPlaylistTrackCurateItems(props, playlistMenuProps, share, tasteItem);
+  const curateItems = buildPlaylistTrackCurateItems(
+    props,
+    playlistMenuProps,
+    share,
+    tasteItem,
+    trackDownloadMenuItem,
+  );
   const items = groupMenuItems(props.queueItems, curateItems, [
     manageItems.length > 0
       ? {
@@ -616,7 +627,11 @@ function buildTrackRowMenu<T extends PlaylistPanelTrack>(params: {
       actions={actions}
       track={track}
       onViewInfo={props.onViewTrackInfo}
-      onEditArtwork={props.onEditTrackArtwork}
+      onEditArtwork={
+        flowLibraryFile(track, props.playbackSource?.type === "flow" ? "flow" : "playlist")
+          ? undefined
+          : props.onEditTrackArtwork
+      }
       download={params.download}
       canReSearch={params.canReSearch}
       canManualReSearch={params.canManualReSearch}
@@ -707,6 +722,7 @@ function buildPlaylistTrackRow<T extends PlaylistPanelTrack>(params: {
     subtitle: resolveRowSubtitle(track.artistName, flowStatus, reason),
     reason,
     addedBy: track.addedBy,
+    addedAt: track.addedAt,
     time: flowStatus ?? formatTrackDuration(track.durationMs),
     ...buildTrackNavigationFields(track, props),
     ...params.playback({
@@ -1010,6 +1026,7 @@ function usePlaylistTrackFiltering<T extends PlaylistPanelTrack>(params: {
     showYear,
     reasonsVary,
     showAddedBy: tracks.some((track) => track.addedBy !== undefined),
+    showAddedAt: tracks.some((track) => track.addedAt != null),
     exceptions,
     activeReplacementTrackIds,
   };
@@ -1157,6 +1174,7 @@ export function PlaylistTracksPanel<T extends PlaylistPanelTrack>(
           showYear={view.showYear}
           showReason={view.reasonsVary}
           showAddedBy={view.showAddedBy}
+          showAddedAt={view.showAddedAt}
           wideTime={rows.some((row) => typeof row.time !== "string")}
           sort={{ key: sortKey, direction: sortDirection, onSort: handleSort }}
           onReorder={resolveReorderHandler(props.onReorder, inPlaylistOrder)}

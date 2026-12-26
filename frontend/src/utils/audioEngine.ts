@@ -1,4 +1,5 @@
 import { createBlendPlayback, type BlendPlayback, type Transition } from "./blendPlayback.ts";
+import { CATALOG_PREVIEW_PREFIX } from "../../../lib/deezerPreview.ts";
 import { createSmartRepeat, type SmartRepeatView } from "./smartRepeat/player.ts";
 import { createPlayTracker } from "./playTracker.ts";
 import { canBoostElement, createElementBoost } from "./elementBoost.ts";
@@ -41,19 +42,43 @@ type AudioHandlers = {
 
 export type AudioPlayAttemptResult = "playing" | "blocked" | "failed" | "paused";
 
-type LoadOptions = AudioHandlers & {
+type AudioSources = {
   src: string;
   isPreview?: boolean;
   fullPreviewSrc?: string;
-  autoplay?: boolean;
-  duration?: number;
-  startAt?: number;
-  transition?: Transition | null;
-  canTranscode?: boolean;
+  fallbackClipSrc?: string;
+  findClip?: () => Promise<string | null>;
 };
 
+type LoadOptions = AudioHandlers &
+  AudioSources & {
+    autoplay?: boolean;
+    duration?: number;
+    startAt?: number;
+    transition?: Transition | null;
+    canTranscode?: boolean;
+  };
+
+function playbackSources(options: AudioSources) {
+  const { src, isPreview, fullPreviewSrc, fallbackClipSrc, findClip } = options;
+  const fallbackSources: string[] = [];
+  if (fullPreviewSrc) fallbackSources.push(src);
+  if (fallbackClipSrc) fallbackSources.push(fallbackClipSrc);
+  return {
+    src: fullPreviewSrc ?? src,
+    fallbackSources,
+    findClip,
+    catalogClip: src.startsWith(CATALOG_PREVIEW_PREFIX),
+    clip: Boolean(isPreview && !fullPreviewSrc && (fallbackClipSrc || findClip)),
+  };
+}
+
 type AudioEntry = {
-  fallbackSrc?: string;
+  fallbackSources: string[];
+  findClip?: () => Promise<string | null>;
+  finding?: boolean;
+  catalogClip: boolean;
+  clip: boolean;
   src: string;
   duration: number;
   wantsPlay: boolean;
@@ -94,6 +119,8 @@ const LATE_LEVELING_STEPS = 20;
 const LATE_LEVELING_STEP_MS = 75;
 const HAVE_METADATA = 1;
 const PREVIEW_START_SECONDS = 5;
+const CATALOG_CLIP_SECONDS = 30;
+const CLIP_START_TIMEOUT_MS = 8000;
 
 /** Quiet tracks get louder only until their true peak reaches the ceiling, so boost never clips. */
 export function levelingGain(lufs: number, truePeakDbtp: number | null) {
@@ -114,7 +141,7 @@ function isOwnStream(src: string) {
     const url = new URL(src, window.location.href);
     return (
       url.origin === new URL(API_BASE_URL, window.location.href).origin &&
-      !/\/(?:deezer\/preview|previews)(?:\/|$)/i.test(url.pathname)
+      !/\/(?:(?:deezer|catalog)\/preview|previews)(?:\/|$)/i.test(url.pathname)
     );
   } catch {
     return false;
@@ -135,6 +162,9 @@ function sameSnapshot<T extends Record<string, unknown>>(a: T, b: T) {
 
 function fetchLoudness(src: string): Loudness {
   const controller = new AbortController();
+  if (src.startsWith("blob:") || src.startsWith("data:")) {
+    return { controller, gain: Promise.resolve(null) };
+  }
   const gain = fetch(src, {
     method: "HEAD",
     credentials: "same-origin",
@@ -173,6 +203,7 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
     airplayWireless: Boolean(outputNode.webkitCurrentPlaybackTargetIsWireless),
   };
   let playAttempt = 0;
+  let clipTimeout: ReturnType<typeof setTimeout> | undefined;
   let lastPlayPromise: Promise<AudioPlayAttemptResult> = Promise.resolve("paused");
   const listeners = new Set<() => void>();
   const seekListeners = new Set<() => void>();
@@ -193,13 +224,15 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
 
   const readSnapshot = (): AudioSnapshot => {
     if (!current) return IDLE_SNAPSHOT;
-    const duration = mix ? mix.duration || Number.NaN : node.duration;
+    const loaded = mix ? mix.duration || Number.NaN : node.duration;
+    const duration = Number.isFinite(loaded) ? loaded : current.duration;
     return {
       isLoading: current.loading,
       isPlaying: current.playing,
       isStarting: current.wantsPlay && !current.playing,
       smartRepeat: smart.view,
-      duration: Number.isFinite(duration) ? duration : current.duration,
+      // WebKit can report the full song length for an iTunes preview.
+      duration: current.catalogClip ? Math.min(duration, CATALOG_CLIP_SECONDS) : duration,
     };
   };
 
@@ -271,6 +304,14 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
 
   const attemptPlay = (entry: AudioEntry): Promise<AudioPlayAttemptResult> => {
     const attempt = ++playAttempt;
+    clearTimeout(clipTimeout);
+    if (entry.clip && !entry.playing) {
+      clipTimeout = setTimeout(() => {
+        if (current === entry && attempt === playAttempt && entry.wantsPlay && !entry.playing) {
+          streamFailed(null);
+        }
+      }, CLIP_START_TIMEOUT_MS);
+    }
     let request: Promise<void>;
     boost.resume();
     try {
@@ -338,7 +379,7 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
   function trackTime(position: number, jumped: boolean) {
     const entry = current;
     if (!entry) return;
-    if (entry.fallbackSrc && position >= PREVIEW_START_SECONDS) entry.fallbackSrc = undefined;
+    if (position >= PREVIEW_START_SECONDS) entry.fallbackSources.length = 0;
     if (jumped) {
       entry.tracker.seeking();
       emitSeek();
@@ -346,6 +387,31 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
     if (entry.tracker.update(position, mix?.duration ?? node.duration)) {
       entry.handlers?.onPlayed?.();
     }
+  }
+
+  function streamFailed(error: MediaError | null) {
+    clearTimeout(clipTimeout);
+    const entry = current;
+    if (!entry) return;
+    const next = entry.fallbackSources.shift();
+    if (next) {
+      entry.src = next;
+      entry.clip = true;
+      entry.startAt = 0;
+      entry.loaded = false;
+      entry.playing = false;
+      entry.loading = entry.wantsPlay;
+      if (entry.handlers) entry.handlers.onPlayed = undefined;
+      loadStream(entry);
+      return;
+    }
+    entry.loading = false;
+    smart.restore(false);
+    entry.playing = false;
+    entry.wantsPlay = false;
+    if (entry.clip) node.pause();
+    emit();
+    entry.handlers?.onLoadError?.(error);
   }
 
   function bindAudio() {
@@ -385,6 +451,7 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
       emit();
     });
     listen("playing", () => {
+      clearTimeout(clipTimeout);
       const entry = current;
       if (!entry) return;
       entry.loaded = true;
@@ -398,33 +465,13 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
       emit();
     });
     listen("pause", () => {
-      if (!current || node.ended || !node.paused || smart.active) return;
+      if (!current || current.finding || node.ended || !node.paused || smart.active) return;
       current.playing = false;
       current.wantsPlay = false;
       emit();
     });
     listen("ended", ended);
-    listen("error", () => {
-      const entry = current;
-      if (!entry) return;
-      if (entry.fallbackSrc) {
-        entry.src = entry.fallbackSrc;
-        entry.fallbackSrc = undefined;
-        entry.startAt = 0;
-        entry.loaded = false;
-        entry.playing = false;
-        entry.loading = entry.wantsPlay;
-        if (entry.handlers) entry.handlers.onPlayed = undefined;
-        loadStream(entry);
-        return;
-      }
-      entry.loading = false;
-      smart.restore(false);
-      entry.playing = false;
-      entry.wantsPlay = false;
-      emit();
-      entry.handlers?.onLoadError?.(node.error);
-    });
+    listen("error", () => streamFailed(node.error));
     listen("timeupdate", () => {
       if (smart.active || node.seeking) return;
       trackTime(node.currentTime, false);
@@ -462,9 +509,32 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
     mix = undefined;
   }
 
+  async function findStream(entry: AudioEntry, findClip: () => Promise<string | null>) {
+    const clip = await findClip();
+    if (current !== entry) return "failed";
+    entry.finding = false;
+    if (clip) {
+      entry.fallbackSources.unshift(entry.src);
+      entry.src = clip;
+    }
+    loadStream(entry);
+    return lastPlayPromise;
+  }
+
   function loadStream(entry: AudioEntry) {
     stopMix();
     if (!node.isConnected) document.body.append(node);
+    const { findClip } = entry;
+    if (findClip && entry.wantsPlay) {
+      entry.findClip = undefined;
+      entry.finding = true;
+      node.removeAttribute("src");
+      // Safari only lets audio start after the search if this tap already loaded the element.
+      node.load();
+      lastPlayPromise = findStream(entry, findClip);
+      emit();
+      return;
+    }
     node.muted = muted;
     node.crossOrigin = isOwnStream(entry.src) ? "anonymous" : null;
     if (entry.wantsPlay) node.src = entry.src;
@@ -562,12 +632,12 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
 
   function createEntry(options: LoadOptions): AudioEntry {
     const { onEnd, onStart, onLoadError, onPlayBlocked } = options;
-    const src = options.fullPreviewSrc ?? options.src;
+    const sources = playbackSources(options);
+    const { src } = sources;
     const onPlayed = options.isPreview && !options.fullPreviewSrc ? undefined : options.onPlayed;
     const autoplay = options.autoplay ?? true;
     return {
-      fallbackSrc: options.fullPreviewSrc ? options.src : undefined,
-      src,
+      ...sources,
       duration: options.duration ?? 0,
       wantsPlay: autoplay,
       startAt: options.startAt ?? 0,
@@ -663,6 +733,7 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
       }
       current.wantsPlay = true;
       current.loading = !current.loaded;
+      if (current.finding) return emit();
       if (mix) {
         const entry = current;
         lastPlayPromise = mix.play().then(() => {
@@ -766,6 +837,7 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
       }
     },
     unload() {
+      clearTimeout(clipTimeout);
       stopLevelingRamp();
       stopMix();
       smart.setTrack(null);

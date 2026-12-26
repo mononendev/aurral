@@ -109,6 +109,11 @@ export const queryKeys = {
   trackFavorites: ["library", "favorites", "tracks"],
   libraryAlbumsPrefix: ["library", "albums"],
   libraryArtist: (mbid: MaybeText): QueryKey => ["library", "artist", mbid || null],
+  libraryArtistAppearances: (artistId: MaybeId): QueryKey => [
+    "library",
+    "artist-appearances",
+    artistId ? String(artistId) : null,
+  ],
   libraryMatches: (
     kind: "artist" | "album" | "track",
     id: string | number,
@@ -270,9 +275,11 @@ export const queryKeys = {
     sort || "dateDesc",
   ],
   storageHealth: ["settings", "storage-health"],
+  supporter: (userId: MaybeId) => ["settings", "supporter", userId],
   settingsTasks: ["settings", "tasks"],
   logsRoot: ["settings", "logs"],
   logProblems: ["settings", "logs", "problems"],
+  logTriageKeys: ["settings", "logs", "triage-keys"],
   logs: (filters: Record<string, string>): QueryKey => ["settings", "logs", "lines", filters],
   prowlarrIndexers: ["settings", "prowlarr-indexers"],
   tasteFeedback: (userId: MaybeId): QueryKey => ["discovery", "feedback", userId],

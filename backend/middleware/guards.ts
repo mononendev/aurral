@@ -14,6 +14,7 @@ import {
 } from "../services/auth.ts";
 import { reauthRequiredPayload } from "../services/authMethods.ts";
 import { isBlockedForPluginUserAccess } from "../services/plugins/pluginUserTokens.ts";
+import { extractScopedBearerKey } from "../services/scopedKeys.ts";
 import type { AppEnv, RequestUser } from "./requestUser.ts";
 
 type SignedIn = AppEnv & { Variables: { user: RequestUser } };
@@ -122,11 +123,15 @@ const isConnectOpen = (method: string, path: string) =>
     (path.startsWith("/api/image-proxy/") || path.startsWith("/api/deezer/preview/")));
 
 const tokenPaths = [
+  /^\/api\/library\/file-downloads\/track\/[^/]+\/[^/]+$/i,
+  /^\/api\/library\/file-downloads\/album\/[^/]+$/i,
   /^\/api\/library\/stream\/[^/]+\/[^/]+$/i,
   /^\/api\/library\/file-stream\/[^/]+\/[^/]+$/i,
   /^\/api\/lounge\/[^/]+\/stream\/[^/]+$/i,
   /^\/api\/playlists\/stream\/[^/]+$/i,
   /^\/api\/playlists\/staging-stream\/[^/]+$/i,
+  /^\/api\/playlists\/jobs\/[^/]+\/manual-search\/preview$/i,
+  /^\/api\/playlists\/jobs\/[^/]+\/library-files\/[1-9]\d*\/stream$/i,
   /^\/api\/deezer\/preview$/i,
   /^\/api\/mix\/stems\/[1-9]\d*\/(?:vocals|drums)$/i,
   /^\/api\/previews$/i,
@@ -155,6 +160,7 @@ const applyAuth = (
   c.set("user", auth.user);
   if (auth.session) c.set("session", auth.session);
   if (auth.pluginAuth) c.set("pluginAuth", auth.pluginAuth);
+  if (auth.localBypass) c.set("localBypass", true);
   c.res.headers.set("Cross-Origin-Resource-Policy", "cross-origin");
 };
 
@@ -201,9 +207,18 @@ function rejectUnauthenticated(
   return null;
 }
 
+const isTriageLogRequest = (method: string, path: string) =>
+  (method === "GET" &&
+    (path === "/api/logs" || path === "/api/logs/problems" || path === "/api/logs/export")) ||
+  (method === "POST" && path === "/api/logs/fresh");
+
+const hasTriageBearer = (c: Context<AppEnv>) =>
+  Boolean(extractScopedBearerKey("triage", c.req.header("authorization")));
+
 export const authenticate = createMiddleware<AppEnv>(async (c, next) => {
   const { method, path } = c.req;
   if (!path.startsWith("/api") || isOpen(method, path)) return next();
+  if (isTriageLogRequest(method, path) && hasTriageBearer(c)) return next();
   const credentials = requestCredentials(c);
   const crossSite = isCrossSite(credentials);
   const linkToken = acceptsLinkToken(method, path);
@@ -220,6 +235,7 @@ export const authenticate = createMiddleware<AppEnv>(async (c, next) => {
 export const authenticateConnect = createMiddleware<AppEnv>(async (c, next) => {
   const { method, path } = c.req;
   if (!path.startsWith("/api") || isConnectOpen(method, path)) return next();
+  if (isTriageLogRequest(method, path) && hasTriageBearer(c)) return next();
   const credentials = requestCredentials(c);
   const linkToken = acceptsLinkToken(method, path);
   const auth = linkToken ? resolveTokenAuth(credentials) : resolveRequestAuth(credentials);

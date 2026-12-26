@@ -24,7 +24,7 @@ import {
 import { parseFile } from "../musicMetadata.ts";
 import type { LibraryMediaFilesRow } from "../../db/rows.ts";
 import { classifyLibraryFileQuality, getQualityProfile } from "../qualityProfile.ts";
-import { removeSidecars } from "../libraryFiles/fileTransfer.ts";
+import { removeSidecars, transferSidecars } from "../libraryFiles/fileTransfer.ts";
 import {
   isLibraryScanActive,
   libraryScannedAt,
@@ -746,6 +746,9 @@ async function adoptFileIntoPlaylist(
     options.track,
   );
   const committed = await commitDownloadedFile(resolvedSource, destPath);
+  // Move the lyrics sidecar with the adopted file instead of leaving it in the
+  // flow folder that a reset deletes.
+  await transferSidecars(resolvedSource, committed, "move").catch(() => {});
   retargetJobsToPath(resolvedSource, committed);
   return path.resolve(committed);
 }
@@ -1640,10 +1643,9 @@ function finalizeReuseSideEffects(params: {
       sourceType: source.sourceType,
     });
   }
-  const movedFrom =
-    finalPath === path.resolve(source.sourcePath)
-      ? []
-      : downloadTracker.getDoneByFinalPath(finalPath);
+  const resolvedSource = path.resolve(source.sourcePath);
+  const moved = finalPath !== resolvedSource;
+  const movedFrom = moved ? downloadTracker.getDoneByFinalPath(finalPath) : [];
   const refreshTypes = [
     playlistType,
     ...movedFrom.map((job) => job.playlistType),
@@ -1652,7 +1654,7 @@ function finalizeReuseSideEffects(params: {
   refreshPlaylistAfterReuse(
     refreshTypes,
     targetPlaylistType === "library",
-    track.requestGroupId ? [finalPath] : null,
+    moved ? [resolvedSource, finalPath] : [finalPath],
   ).catch((error) => {
     console.warn(
       `[FileReuse] Failed to refresh playlist ${playlistType}: ${

@@ -12,13 +12,16 @@ import { sendFile } from "../../../services/fileResponses.ts";
 import { getLibraryArtwork, type LibraryArtworkKind } from "../../../services/libraryArtwork.ts";
 import { sendViaNode } from "../../shared/sendViaNode.ts";
 import {
+  getLibraryArtistIdentity,
   getLibraryFavoriteTargetKeys,
   getLibraryHome,
   getLibraryPage,
   LIBRARY_VIEW,
 } from "../../../services/libraryQueryService.ts";
+import { getArtistAppearsOnTracks } from "../../../services/queueTracks.ts";
 import {
   getLibraryStars,
+  getLibraryPageStars,
   getLibraryFavorites,
   getTrackFavorites,
   restoreStars,
@@ -131,14 +134,8 @@ function buildLibraryHomePayload(
   user: AppEnv["Variables"]["user"],
   options: { source?: string; limit?: number; compact: boolean },
 ) {
-  const stars = getLibraryStars(user);
-  return toPublicLibraryHome(
-    getLibraryHome({
-      ...options,
-      userId: user?.id ?? null,
-    }),
-    user ? stars.keys : null,
-  );
+  const home = getLibraryHome({ ...options, userId: user?.id ?? null });
+  return toPublicLibraryHome(home, getLibraryPageStars(user, home));
 }
 
 const libraryHome = factory.createHandlers(noCache, validate("query", homeQuery), (c) => {
@@ -186,27 +183,25 @@ const fetchPublicLibraryPage = (
   user: AppEnv["Variables"]["user"],
   parsed: NonNullable<ReturnType<typeof parseLibraryPageQuery>>,
 ) => {
-  const stars = getLibraryStars(user);
-  return toPublicLibraryPage(
-    getLibraryPage({
-      source: query.source,
-      availableOnly: resolveAvailableOnly(query.availableOnly),
-      kind: parsed.kind,
-      page: query.page,
-      pageSize: parsed.pageSize,
-      query: query.query,
-      genre: query.genre,
-      status: query.status,
-      sort: query.sort,
-      direction: query.direction,
-      artistId: query.artistId,
-      albumId: query.albumId,
-      userId: user?.id ?? null,
-      favorites: query.favorite ? stars.favorites : null,
-      includeGenres: !parsed.compact,
-    }),
-    user ? stars.keys : null,
-  );
+  const stars = query.favorite ? getLibraryStars(user) : null;
+  const page = getLibraryPage({
+    source: query.source,
+    availableOnly: resolveAvailableOnly(query.availableOnly),
+    kind: parsed.kind,
+    page: query.page,
+    pageSize: parsed.pageSize,
+    query: query.query,
+    genre: query.genre,
+    status: query.status,
+    sort: query.sort,
+    direction: query.direction,
+    artistId: query.artistId,
+    albumId: query.albumId,
+    userId: user?.id ?? null,
+    favorites: stars?.favorites ?? null,
+    includeGenres: !parsed.compact,
+  });
+  return toPublicLibraryPage(page, user && stars ? stars.keys : getLibraryPageStars(user, page));
 };
 
 const libraryPage = factory.createHandlers(noCache, validate("query", pageQuery), (c) => {
@@ -239,6 +234,21 @@ export default new Hono<AppEnv>()
     const plays = getLibraryArtistPlays(c.var.user.id, Number(c.req.param("artistId")));
     if (plays === null) return c.json({ error: "Artist not found" }, 404);
     return c.json({ plays }, 200);
+  })
+  .get("/artists/:artistId/appearances", noCache, (c) => {
+    const artist = getLibraryArtistIdentity(Number(c.req.param("artistId")));
+    if (!artist) return c.json({ error: "Artist not found" }, 404);
+    return c.json(
+      {
+        tracks: getArtistAppearsOnTracks({
+          artistId: artist.id,
+          mbid: artist.mbid,
+          name: artist.name,
+          revision: artist.revision,
+        }),
+      },
+      200,
+    );
   })
   .post("/refresh", requireAuth, validate("json", refreshInput), (c) => {
     const { mode, fresh, albumId, artistId } = c.req.valid("json");

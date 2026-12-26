@@ -1,4 +1,5 @@
 import "../helpers/unpacedMetadata.ts";
+import * as v from "valibot";
 import { requireFixture } from "./fixtures.ts";
 import { localDownloadWorker } from "../download/fixtures.ts";
 import { test, beforeEach, afterAll, vi } from "vite-plus/test";
@@ -232,6 +233,56 @@ test("a playlist adds its tracks to the Library and deleting it keeps every file
   await assertStillInLibrary(libraryFile);
   await assertStillInLibrary(compilationFile);
   await assertStillInLibrary(fetchedFile);
+});
+
+test("appending a track with an existing Library job does not scan the library", async () => {
+  const track = { artistName: "Reuse Band", albumName: "Reuse Record", trackName: "Already Here" };
+  const libraryFile = await addLibraryFile(track);
+  const jobId = downloadTracker.addJob(track, "library");
+  assert.ok(jobId != null);
+  downloadTracker.setDone(jobId, libraryFile, track.albumName);
+  const { playlist } = await createPlaylist([], { name: "Empty playlist" });
+  const scheduleScanLibrary = vi.spyOn(playlistManager, "scheduleScanLibrary");
+  scheduleScanLibrary.mockClear();
+
+  await operations.processPlaylistOperation({
+    kind: "static-playlist-append-tracks",
+    playlistId: playlist.id,
+    tracks: [track],
+  });
+
+  assert.equal(scheduleScanLibrary.mock.calls.length, 0);
+  const stored = config.flowPlaylistConfig.getStaticPlaylist(playlist.id)?.tracks[0];
+  assert.equal(stored?.canonicalJobId, jobId);
+});
+
+test("syncing an imported playlist onto an existing Library job does not scan the library", async () => {
+  const track = { artistName: "Sync Band", albumName: "Sync Record", trackName: "Already Synced" };
+  const libraryFile = await addLibraryFile(track);
+  const jobId = downloadTracker.addJob(track, "library");
+  assert.ok(jobId != null);
+  downloadTracker.setDone(jobId, libraryFile, track.albumName);
+  const playlist = config.flowPlaylistConfig.createStaticPlaylist({
+    name: "Synced playlist",
+    tracks: [],
+    importSource: synced,
+  });
+  const scheduleScanLibrary = vi.spyOn(playlistManager, "scheduleScanLibrary");
+  scheduleScanLibrary.mockClear();
+
+  await operations.processPlaylistOperation({
+    kind: "static-playlist-update",
+    playlistId: playlist.id,
+    tracks: [track],
+    hasTracksUpdate: true,
+    hasImportSourceUpdate: true,
+    importSource: playlist.importSource,
+    mergeImportSource: true,
+  });
+
+  assert.equal(scheduleScanLibrary.mock.calls.length, 0);
+  const stored = config.flowPlaylistConfig.getStaticPlaylist(playlist.id)?.tracks[0];
+  assert.equal(stored?.canonicalJobId, jobId);
 });
 
 test("deleting a playlist with dropFiles removes only unshared files it downloaded", async () => {
@@ -1205,4 +1256,53 @@ test("linkTracksToLibrary matches Unicode library job names and deduplicates rep
   assert.ok(linked.tracks[1]!.canonicalJobId);
   assert.equal(linked.tracks[2]!.canonicalJobId, linked.tracks[1]!.canonicalJobId);
   assert.equal(linked.createdJobIds.length, 1);
+});
+
+test("guest imports require access and only queue the user's saved track metadata once", async () => {
+  const { playlistOperationQueue: queue } = await import("../../backend/services/jobs/queues.ts");
+  const { getCatalogFavorites } = await import("../../backend/services/catalogFavorites.ts");
+  const { staticPlaylistJobs } = await import("../../backend/services/playlists/playlistJobs.ts");
+  const { id } = requireFixture(
+    userOps.createUser("new-listener", "hash", "user", { accessPlaylists: true }),
+  );
+  const listener = testUser(id, { permissions: { accessPlaylists: true } });
+  const artist = { kind: "artist", name: "New Band", id: randomUUID() };
+  const track = { artistName: artist.name, trackName: "New Song", artistMbid: artist.id };
+  const playlist = {
+    id: randomUUID(),
+    name: "Guest playlist",
+    ownerUserId: 42,
+    downloadMissing: true,
+    tracks: [
+      { ...track, path: "/private/song.flac", canonicalJobId: "another-job", libraryTrackId: 42 },
+    ],
+  };
+  const post = (user: typeof listener | undefined) =>
+    signedInAs(user)
+      .route("/", api)
+      .request("/discover/guest-collection", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ favorites: [artist], playlists: [playlist] }),
+      });
+  assert.equal((await post(undefined)).status, 401);
+  assert.equal((await post(testUser(id))).status, 403);
+  assert.deepEqual(getCatalogFavorites(id).favorites, []);
+  assert.equal(queue.list().length, 0);
+  assert.equal((await post(listener)).status, 200);
+  assert.equal((await post(listener)).status, 200);
+  assert.deepEqual(getCatalogFavorites(id).favorites, [artist]);
+  const jobs = queue.list();
+  assert.equal(jobs.length, 1);
+  const payload = v.parse(operations.playlistOperationSchema, jobs[0]?.payload);
+  assert.equal(payload.kind, "static-playlist-create");
+  assert.equal(payload.ownerUserId, id);
+  assert.equal(payload.downloadMissing, false);
+  assert.deepEqual(payload.tracks, [track]);
+  await operations.processPlaylistOperation(payload);
+  const saved = requireFixture(
+    config.flowPlaylistConfig.getStaticPlaylist(String(payload.playlistId)),
+  );
+  assert.equal(saved.ownerUserId, id);
+  assert.equal(staticPlaylistJobs(saved)[0]?.status, "saved");
 });

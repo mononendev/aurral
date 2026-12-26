@@ -9,6 +9,7 @@ import {
 } from "./downloadJobs/downloadOwnerClient.ts";
 import { flushLibraryDownloadsChanged } from "./downloadJobs/libraryDownloadsChanged.ts";
 import { parseJobPayload } from "./jobs/queue.ts";
+import { refreshQueryStatistics } from "./databaseCompaction.ts";
 import { libraryScanQueue } from "./jobs/queues.ts";
 import { createJobWorker, registerShutdownHandler } from "./jobs/worker.ts";
 import { resolveLibraryScanChangedPaths, type LibraryScanRequest } from "./libraryScanRequest.ts";
@@ -819,6 +820,21 @@ function queueAlbumCoverRefresh(changedFiles: string[]) {
 
 registerShutdownHandler(() => pendingArtworkRefresh);
 
+async function queueCompletedScanArtwork(changedFiles: ChangedFiles, fullScan: boolean) {
+  if (!fullScan) {
+    queueAlbumCoverRefresh([...changedFiles]);
+    return;
+  }
+  try {
+    const { queueFullScanAlbumArtwork } = await import("./libraryScanArtwork.ts");
+    queueFullScanAlbumArtwork(changedFiles);
+  } catch (error) {
+    logger.warn("library", "Could not queue album artwork after a full scan", {
+      reason: safeLogDiagnostic(error),
+    });
+  }
+}
+
 const MAX_READY_TRACKS_IN_BROADCAST = 5;
 
 function broadcastTargetedScanReady(changedFiles: ChangedFiles) {
@@ -876,6 +892,8 @@ const {
     });
     const complete = !readOnly.error && !readOnly.rootsMissed;
     if (complete) noteLibraryScanned({ includeReadOnly, changedPaths, startedAt });
+    // A first scan fills tables SQLite knows nothing about, and finding a file by path then reads them all.
+    if (changedPaths === null) refreshQueryStatistics();
     progress.step();
     await followChangedJobFiles(changedFiles);
     progress.step();
@@ -885,6 +903,8 @@ const {
     finishLibraryScanAttempt({ force, complete });
     const { scheduleAudioAnalysis } = await import("./audioProfiles/index.ts");
     scheduleAudioAnalysis();
+    const { scheduleLibraryGenreSync } = await import("./libraryCatalogGenres.ts");
+    await scheduleLibraryGenreSync({ delayMs: 2000 });
     const needsFinalBroadcast =
       !announced.sent ||
       metadataResolved ||
@@ -898,7 +918,7 @@ const {
       });
     }
     flushLibraryDownloadsChanged();
-    if (changedPaths) queueAlbumCoverRefresh([...changedFiles]);
+    await queueCompletedScanArtwork(changedFiles, changedPaths === null);
     const { pruneLibraryArtwork } = await import("./libraryArtwork.ts");
     await pruneLibraryArtwork().catch((error) =>
       console.error("[libraryScanWorker] Could not prune library artwork:", error),

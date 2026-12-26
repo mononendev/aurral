@@ -2,6 +2,7 @@ import * as v from "valibot";
 import type { albumQuery, resolveTrack, trackQuery } from "./sourcePipeline.ts";
 import type { PLUGIN_SOURCE_PREFIX } from "../plugins/pluginStore.ts";
 import type { ReleaseManifest } from "../releaseManifest.ts";
+import type { SourceAudioMetadata } from "../trackMatching/postDownloadValidator.ts";
 
 const MAX_RESULTS = 50;
 const MAX_FILES = 1000;
@@ -35,6 +36,9 @@ export const trackDownloadResult = v.union([
   v.object({ path: filePathText }),
   v.object({ pending }),
 ]);
+export type TrackDownloadOutcome =
+  | { path: string; sourceMetadata?: SourceAudioMetadata | null }
+  | { pending: string };
 export const albumDownloadResult = v.nullish(v.object({ pending: v.optional(pending) }), {});
 export const fileResults = v.nullable(
   v.pipe(
@@ -61,6 +65,9 @@ export type Upgrade = { currentTier: string | null } | null;
 // source. Any other error fails the step, and the queue retries it.
 export class DownloadSourceError extends Error {}
 export class DownloadFailedError extends DownloadSourceError {}
+// The client doesn't list the download. It may only just have accepted it, so
+// this counts as a failure from the first regular poll on.
+export class DownloadUnlistedError extends DownloadSourceError {}
 
 // The source asks for a break until `retryAt`. Trying another result now would
 // only use up more of what it allows.
@@ -103,7 +110,8 @@ export const NATIVE_SOURCE_IDS = ["deemix", "qbittorrent", "tidarr", "usenet", "
 // listing fails. A download the source filed itself waits for the Library
 // index with its own poll and no `inFlight` call. A source without
 // `inFlight`, like every plugin, gets a `status` call per pending id every 15
-// seconds. A download stops when its `signal` aborts. `status` hands a
+// seconds. A new download also gets a `status` call after 3, 6 and 12 seconds.
+// A download stops when its `signal` aborts. `status` hands a
 // finished download over once, into a folder of its own. `staging` is a
 // folder in Aurral's staging folder, or an absolute path.
 export type DownloadSource = {
@@ -120,7 +128,7 @@ export type DownloadSource = {
       result: TrackResult;
       directory: string;
       signal: AbortSignal;
-    }) => Promise<v.InferOutput<typeof trackDownloadResult>>;
+    }) => Promise<TrackDownloadOutcome>;
     cover?: (result: TrackResult) => Promise<{ data: Uint8Array; format: string } | null>;
   };
   albums?: {

@@ -1,6 +1,7 @@
+import { GUEST } from "../utils/server.ts";
 import { useLocation } from "react-router";
 import RouteLink from "./RouteLink";
-import { useState, useEffect, useCallback, useMemo, type SyntheticEvent } from "react";
+import { useCallback, useMemo, type SyntheticEvent } from "react";
 import {
   AudioWaveform,
   Heart,
@@ -15,9 +16,14 @@ import { useAuth } from "../contexts/AuthContext";
 import { usePluginPlacements } from "../hooks/usePluginActions.ts";
 import { usePlaylistStatusQuery } from "../hooks/usePlaylistStatusQuery";
 import { DEFAULT_SHOWS_FILTER } from "../navigation/showsNavConfig";
-import { useSiteLogo } from "../hooks/useSiteLogo";
+import { useSupporter } from "../hooks/useSupporter";
+import { useThemeDocument } from "../hooks/useThemeDocument";
+import { SidebarLogo } from "./SidebarLogo";
 import TooltipButton from "./TooltipButton";
 import SidebarPlaylists from "./SidebarPlaylists";
+import { SupporterPrompt } from "./SidebarSupporter";
+import { useAfterPaint } from "../hooks/useAfterPaint.ts";
+import { useMediaQuery } from "../hooks/useMediaQuery.ts";
 import { useSectionNav } from "../navigation/useSectionNav.ts";
 
 type SidebarProps = {
@@ -37,12 +43,13 @@ type SidebarNavItem = {
 function SidebarBrand({
   isIcons,
   onToggle,
-  logo,
+  supporter,
 }: {
   isIcons: boolean;
   onToggle: () => void;
-  logo: ReturnType<typeof useSiteLogo>;
+  supporter: boolean;
 }) {
+  const { goldRecord } = useThemeDocument();
   return (
     <div className="sidebar-brand">
       <TooltipButton
@@ -54,7 +61,7 @@ function SidebarBrand({
         <Menu aria-hidden="true" />
       </TooltipButton>
       <RouteLink to="/" className="sidebar-logo-link">
-        <img src={logo.src} alt="Aurral logo" className={`sidebar-logo${logo.className}`} />
+        <SidebarLogo gold={supporter && goldRecord} />
         <span className="sidebar-title">Aurral</span>
       </RouteLink>
     </div>
@@ -109,20 +116,6 @@ function SidebarNavList({
   );
 }
 
-function useSidebarDesktop() {
-  const [isDesktop, setIsDesktop] = useState(() =>
-    typeof window !== "undefined" ? window.matchMedia("(min-width: 768px)").matches : true,
-  );
-  useEffect(() => {
-    if (typeof window === "undefined") return undefined;
-    const mediaQuery = window.matchMedia("(min-width: 768px)");
-    const onChange = (event: MediaQueryListEvent) => setIsDesktop(event.matches);
-    mediaQuery.addEventListener("change", onChange);
-    return () => mediaQuery.removeEventListener("change", onChange);
-  }, []);
-  return isDesktop;
-}
-
 function buildSidebarNavItems(
   hasPermission: ReturnType<typeof useAuth>["hasPermission"],
   pinnedHomes: ReturnType<typeof usePluginPlacements>["homes"],
@@ -134,7 +127,11 @@ function buildSidebarNavItems(
     { path: "/flows", label: "Flows", icon: AudioWaveform, permission: "accessFlows" },
     { path: `/shows/${DEFAULT_SHOWS_FILTER}`, label: "Shows", icon: Ticket, section: "shows" },
   ];
-  const filtered = items.filter((item) => !item.permission || hasPermission(item.permission));
+  const filtered = items.filter(
+    (item) =>
+      (!GUEST || item.section !== "library") &&
+      (!item.permission || hasPermission(item.permission)),
+  );
   const titleCounts = new Map<string, number>();
   for (const home of pinnedHomes) {
     titleCounts.set(home.title, (titleCounts.get(home.title) ?? 0) + 1);
@@ -157,6 +154,12 @@ function isSidebarItemActive(
   return pathname === item.path || pathname.startsWith(`${item.path}/`);
 }
 
+function useSidebarSupporter(isDesktop: boolean) {
+  const afterPaint = useAfterPaint();
+  const { data } = useSupporter(!GUEST && isDesktop && afterPaint);
+  return { supporter: data?.supporter === true, showPrompt: isDesktop && data?.showPrompt };
+}
+
 function Sidebar({ mode, width = 208, onToggle }: SidebarProps) {
   const location = useLocation();
   const { hasPermission, hasFeature } = useAuth();
@@ -168,13 +171,13 @@ function Sidebar({ mode, width = 208, onToggle }: SidebarProps) {
         : [],
     [hasFeature, placements.homes],
   );
-  const logo = useSiteLogo();
   const sectionId = useSectionNav()?.id;
   const hasPlaylistAccess = hasPermission("accessPlaylists");
   const { data: playlistStatus } = usePlaylistStatusQuery({
     enabled: hasPlaylistAccess,
   });
-  const isDesktop = useSidebarDesktop();
+  const isDesktop = useMediaQuery("(min-width: 768px)");
+  const { supporter, showPrompt } = useSidebarSupporter(isDesktop);
   const isIcons = mode === "icons" && isDesktop;
   const positionSidebarTooltip = useCallback((event: SyntheticEvent<HTMLElement>) => {
     const link = event.currentTarget;
@@ -199,7 +202,7 @@ function Sidebar({ mode, width = 208, onToggle }: SidebarProps) {
 
   return (
     <>
-      <SidebarBrand isIcons={isIcons} onToggle={onToggle} logo={logo} />
+      <SidebarBrand isIcons={isIcons} onToggle={onToggle} supporter={supporter} />
       <aside
         className={`sidebar-shell sidebar-shell--${modeSuffix} sidebar-shell--new ${translateClass}`}
         aria-label="Primary navigation"
@@ -217,6 +220,7 @@ function Sidebar({ mode, width = 208, onToggle }: SidebarProps) {
             />
           </div>
 
+          {showPrompt && <SupporterPrompt compact={isIcons || width < 172} />}
           {hasPlaylistAccess && (
             <SidebarPlaylists
               status={playlistStatus}

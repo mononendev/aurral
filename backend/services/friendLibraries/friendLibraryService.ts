@@ -1,6 +1,7 @@
 import * as v from "valibot";
 import { asAppError } from "../../../lib/errors.ts";
 import { db } from "../../config/db-sqlite.ts";
+import { syncArtistGenreIndex } from "../../config/library-genre-index.ts";
 import type {
   HubLinksRow,
   LibraryAlbumsRow,
@@ -536,7 +537,10 @@ function upsertPeerArtist(
       timestamp,
       timestamp,
     );
-    if (inserted) return inserted;
+    if (inserted) {
+      syncArtistGenreIndex(db, inserted);
+      return inserted;
+    }
   }
   return upsertLibraryArtist({
     identityKey,
@@ -614,13 +618,17 @@ function resolvePeerTrackIdentity(
   return { identityKey, existingTrack };
 }
 
+const trackMonitoredAnywhereStmt = db.prepare<[number]>(
+  "SELECT 1 FROM library_album_tracks WHERE track_id = ? AND monitored = 1 LIMIT 1",
+);
+
 function isTrackProtectedFromPeer(
   existingTrack: LibraryTracksRow | null | undefined,
   grantId: string,
 ) {
   if (!existingTrack) return false;
   return (
-    existingTrack.monitored === 1 ||
+    Boolean(trackMonitoredAnywhereStmt.get(existingTrack.id)) ||
     Boolean(trackProtectedFromPeerStmt.get(existingTrack.id, grantId))
   );
 }
@@ -672,7 +680,8 @@ function upsertPeerTrack({
     trackId: upsertedTrack.id,
     discNumber,
     trackNumber,
-    keepPosition: localAlbumEntry.protected,
+    monitored: false,
+    position: localAlbumEntry.protected ? "keep" : "append",
   });
   const mediaPath = buildFriendMediaPath(grantId, track.albumId, track.id);
   seenPaths.add(mediaPath);

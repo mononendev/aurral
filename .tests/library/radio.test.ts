@@ -202,24 +202,61 @@ test("a track radio mixes the seed artist with similar and same-genre artists, n
   assert.ok(artists.every((name, index) => name !== artists[index - 1]));
 });
 
-test("a radio follows the main genres of tracks, not the broad or stray tags of their artists", async () => {
-  const house = Array.from({ length: 8 }, () => ["house"]);
-  const seed = addArtist("Daft Punk", 8, ["house", "r&b"], ["house"], house);
+test("a radio follows the main genres of releases, not the broad or stray tags of their artists", async () => {
+  const seed = addArtist("Daft Punk", 8, ["house", "r&b"], ["house"]);
   addArtist("Chance the Rapper", 4, ["r&b"]);
-  const kendrick = addArtist(
-    "Kendrick Lamar",
-    6,
-    ["house", "hip hop"],
-    ["hip hop"],
-    [["house"], ["house"], ["rap"], ["rap"], ["rap"], ["rap"]],
-  );
-  addArtist(
-    "Travis Scott",
-    6,
-    ["rap"],
-    ["rap"],
-    [["house"], ...Array.from({ length: 5 }, () => ["rap"])],
-  );
+  const kendrick = addArtist("Kendrick Lamar", 2, ["house", "hip hop"], ["house"]);
+  const kendrickRapAlbum = store.upsertLibraryAlbum({
+    identityKey: "album:Kendrick Lamar:rap",
+    artistId: kendrick.artist.id,
+    title: "Kendrick Lamar Rap LP",
+    metadata: { genres: ["hip hop"] },
+  });
+  for (let index = 0; index < 4; index += 1) {
+    const track = store.upsertLibraryTrack({
+      identityKey: `track:Kendrick Lamar:rap:${index}`,
+      title: `Kendrick Rap ${index}`,
+      artistName: "Kendrick Lamar",
+    });
+    store.linkLibraryAlbumTrack({
+      albumId: kendrickRapAlbum.id,
+      trackId: track.id,
+      trackNumber: index + 1,
+    });
+    store.upsertLibraryMediaFile({
+      trackId: track.id,
+      albumId: kendrickRapAlbum.id,
+      source: "aurral",
+      path: `/music/Kendrick Lamar/rap-${index}.flac`,
+      format: "flac",
+    });
+  }
+  const travis = addArtist("Travis Scott", 1, ["hip hop"], ["house"]);
+  const travisRapAlbum = store.upsertLibraryAlbum({
+    identityKey: "album:Travis Scott:rap",
+    artistId: travis.artist.id,
+    title: "Travis Scott Rap LP",
+    metadata: { genres: ["hip hop"] },
+  });
+  for (let index = 0; index < 5; index += 1) {
+    const track = store.upsertLibraryTrack({
+      identityKey: `track:Travis Scott:rap:${index}`,
+      title: `Travis Rap ${index}`,
+      artistName: "Travis Scott",
+    });
+    store.linkLibraryAlbumTrack({
+      albumId: travisRapAlbum.id,
+      trackId: track.id,
+      trackNumber: index + 1,
+    });
+    store.upsertLibraryMediaFile({
+      trackId: track.id,
+      albumId: travisRapAlbum.id,
+      source: "aurral",
+      path: `/music/Travis Scott/rap-${index}.flac`,
+      format: "flac",
+    });
+  }
 
   const picks = await buildRadio({
     userId,
@@ -230,7 +267,7 @@ test("a radio follows the main genres of tracks, not the broad or stray tags of 
   });
 
   assert.deepEqual(countByArtist(picks), { "Daft Punk": 2, "Kendrick Lamar": 2 });
-  const houseTracks = kendrick.tracks.slice(0, 2).map((track) => track.id);
+  const houseTracks = kendrick.tracks.map((track) => track.id);
   const shortPool = await buildRadio({
     userId,
     seed: { trackIds: [String(seed.tracks[0]!.id)] },
@@ -593,12 +630,56 @@ test("a song bridge moves toward the destination and can replace its middle with
   assert.equal(canBridge(), true);
   assert.deepEqual(bridgeSongs(userId, "Blocked"), []);
   assert.equal(bridgeSongs(userId, "").length, 5);
-  const route = (from: number, to: number, avoid: number[] = []) =>
-    songBridge(userId, { from, to, avoid }).map((track) => track.libraryTrackId);
+  db.prepare("UPDATE library_tracks SET title = 'Holocene' WHERE id = ?").run(first);
+  assert.equal(bridgeSongs(userId, "Start Holocene").length, 1);
+  assert.equal(bridgeSongs(userId, "Holocene Start").length, 1);
+
+  const now = Date.now();
+  const play = db.prepare(`INSERT INTO play_events
+    (user_id,track_id,title,artist,played_at,source,created_at,include_in_taste)
+    VALUES (?,?,'Track 1','Recent',?,'test',0,1)`);
+  play.run(userId, String(middle[1]!), now - 2000);
+  play.run(userId, String(last), now - 1000);
+  assert.deepEqual(
+    bridgeSongs(userId, "")
+      .slice(0, 2)
+      .map((track) => track.libraryTrackId),
+    [last, middle[1]!],
+  );
+
+  const route = (from: number, to: number, avoid: number[] = [], length?: number) =>
+    songBridge(userId, { from, to, avoid, length }).map((track) => track.libraryTrackId);
   assert.deepEqual(route(first, last), [first, ...middle, last]);
   assert.deepEqual(route(last, first), [last, ...middle.toReversed(), first]);
+  assert.deepEqual(route(first, last, [], 8), []);
   const alternate = [102, 112, 122].map((bpm) => add(String(bpm), bpm));
   assert.deepEqual(route(first, last, middle), [first, ...alternate, last]);
+  const longer = route(first, last, [], 8);
+  assert.equal(longer.length, 8);
+  assert.equal(longer[0], first);
+  assert.equal(longer.at(-1), last);
+  assert.equal(new Set(longer).size, 8);
   db.prepare("UPDATE library_media_files SET available=0 WHERE track_id=?").run(last);
   assert.deepEqual(route(first, last), []);
+});
+
+test("song bridge scores the final transition into the destination", async () => {
+  const { songBridge } = await import("../../backend/services/songBridge.ts");
+  const add = (name: string, bpm: number) => {
+    const id = addArtist(name, 1).tracks[0]!.id;
+    analyze(id, true, bpm);
+    return id;
+  };
+  const first = add("Start", 100);
+  const last = add("End", 120);
+  add("Mid1", 100);
+  add("Mid2", 100);
+  const pulledBack = add("PulledBack", 110);
+  const smoothToEnd = add("SmoothToEnd", 118.5);
+  const tracks = songBridge(userId, { from: first, to: last, avoid: [], length: 5 }).map(
+    (track) => track.libraryTrackId,
+  );
+  assert.equal(tracks.length, 5);
+  assert.equal(tracks[3], smoothToEnd);
+  assert.notEqual(tracks[3], pulledBack);
 });

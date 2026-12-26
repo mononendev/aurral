@@ -38,6 +38,7 @@ interface SystemTaskDefinition {
     signal: AbortSignal;
   }) => Promise<{ lease: ReleaseMetadataLease; release: () => void }>;
   run: (payload: Payload, context: RunContext) => unknown;
+  afterComplete?: (payload: Payload, result: unknown) => void;
 }
 
 const stringOrNull = (value: unknown) => (typeof value === "string" ? value : null);
@@ -68,6 +69,39 @@ function parseMonitoringApply(payload: Payload): MonitoringApply {
         : [],
     ),
   };
+}
+
+const genreSyncResultSchema = v.looseObject({
+  hydrated: v.optional(v.number(), 0),
+  fetched: v.optional(v.number(), 0),
+  remaining: v.optional(v.boolean(), false),
+  unsupported: v.optional(v.boolean(), false),
+  retryAfterMs: v.optional(v.number()),
+});
+
+function scheduleNextGenreSync(payload: Payload, result: unknown) {
+  const parsed = v.safeParse(genreSyncResultSchema, result);
+  if (!parsed.success || !parsed.output.remaining || parsed.output.unsupported) return;
+  const { hydrated, fetched, retryAfterMs } = parsed.output;
+  const madeProgress = hydrated > 0 || fetched > 0;
+  const attempts = Number(payload.retryAttempt) || 0;
+  if (!madeProgress && attempts >= 3) return;
+  maintenanceTaskQueue.enqueue(
+    { kind: "library-genre-sync", retryAttempt: madeProgress ? 0 : attempts + 1 },
+    {
+      delayMs: retryAfterMs ?? (madeProgress ? 2000 : 5 * MINUTE),
+      priority: -5,
+      dedupeKey: "library-genre-sync",
+    },
+  );
+}
+
+function retryDeferredCompaction(_payload: Payload, result: unknown) {
+  if (!v.is(v.object({ deferred: v.picklist(["playback", "busy"]) }), result)) return;
+  maintenanceTaskQueue.enqueue(
+    { kind: "database-compaction" },
+    { delayMs: 30 * MINUTE, priority: -5, dedupeKey: "database-compaction-retry" },
+  );
 }
 
 // Kinds that no longer do anything. Jobs queued before an upgrade may still carry them.
@@ -123,8 +157,21 @@ const SYSTEM_TASKS = {
       else {
         const { scheduleAudioAnalysis } = await import("../audioProfiles/index.ts");
         scheduleAudioAnalysis();
+        const { scheduleLibraryGenreSync } = await import("../libraryCatalogGenres.ts");
+        await scheduleLibraryGenreSync({ delayMs: 2000 });
       }
     },
+  },
+  "library-genre-sync": {
+    queue: "maintenance",
+    label: "Library genre sync",
+    description: "Fills catalog genres for matched artists and albums in the Library.",
+    interruptible: true,
+    async run(_payload, { signal }) {
+      const { syncLibraryCatalogGenres } = await import("../libraryCatalogGenres.ts");
+      return syncLibraryCatalogGenres({ signal });
+    },
+    afterComplete: scheduleNextGenreSync,
   },
   "release-metadata-refresh": {
     queue: "releaseMetadata",
@@ -179,6 +226,17 @@ const SYSTEM_TASKS = {
     description: "Removes expired sign-in sessions.",
     schedule: { everyMs: HOUR },
     run: () => cleanExpiredSessions(),
+  },
+  "database-compaction": {
+    queue: "maintenance",
+    label: "Database compaction",
+    description: "Updates query statistics and reclaims unused space in the database.",
+    schedule: { everyMs: 24 * HOUR, priority: -5 },
+    async run() {
+      const { compactDatabase } = await import("../databaseCompaction.ts");
+      return compactDatabase();
+    },
+    afterComplete: retryDeferredCompaction,
   },
   "qbittorrent-cleanup": {
     queue: "maintenance",

@@ -4,9 +4,11 @@ import { parseFile } from "./musicMetadata.ts";
 import { db } from "../config/db-sqlite.ts";
 import type { LibraryMediaFilesRow } from "../db/rows.ts";
 import { indexUnmonitoredJobs } from "./unmonitoredJobs.ts";
+import { monitoredMediaCondition } from "./monitoring.ts";
 import { getEnabledDownloadSources, upgradeSourceIds } from "./downloadSourceService.ts";
 import {
   downloadTracker,
+  linksLibraryFileIntoFlow,
   type DownloadJob,
   type DownloadJobState,
 } from "./downloadJobs/downloadTracker.ts";
@@ -72,8 +74,11 @@ export async function classifyQualityJob(
   return quality;
 }
 
-const listCompletedTracks = () =>
-  downloadTracker.getDoneSummaries().filter((job) => !job.upgradeForJobId);
+// A flow's link to a Library file is left to the Library's own job.
+const listCompletedTracks = (readOnlyRoots = readOnlyFolderPaths()) =>
+  downloadTracker
+    .getDoneSummaries()
+    .filter((job) => !job.upgradeForJobId && !linksLibraryFileIntoFlow(job, { readOnlyRoots }));
 
 export async function reclassifyQualityJobs({ enqueue = false }: { enqueue?: boolean } = {}) {
   const seen = new Set();
@@ -106,7 +111,9 @@ function upgradeBlocker(
 ) {
   if (!isUpgradeEligibleJob(job)) return "ineligible";
   if (isUnmonitored(job)) return "unmonitored";
-  if (downloadTracker.findActiveUpgradeJob(job)) return "already-queued";
+  if (downloadTracker.findActiveUpgradeJob(job) || downloadTracker.hasActiveLocalReplacement(job)) {
+    return "already-queued";
+  }
   const playlistId = job.playlistId || job.playlistType;
   if (!isPipelinePayloadActive({ playlistId, playlistGeneration: job.playlistGeneration }))
     return "ineligible";
@@ -162,18 +169,19 @@ export async function queueQualityUpgrade(job: QualityJob | null | undefined) {
 // Monitored Library tracks whose file Aurral did not download have no job
 // yet. Each one below the cutoff gets the Library job an upgrade replaces.
 function listLibraryUpgradeCandidates(profile: QualityProfile) {
-  const jobPaths = new Set(listCompletedTracks().map((job) => path.resolve(job.finalPath)));
-  const candidates = [];
   const readOnlyRoots = readOnlyFolderPaths();
+  const jobPaths = new Set(
+    listCompletedTracks(readOnlyRoots).map((job) => path.resolve(job.finalPath)),
+  );
+  const candidates = [];
   for (const file of db
     .prepare<[], LibraryUpgradeRow>(
       `SELECT media.path, media.track_id, media.album_id, media.quality_json,
        COALESCE(album.release_group_mbid, album.mbid) AS album_mbid
      FROM library_media_files AS media
-     JOIN library_tracks AS track ON track.id = media.track_id
      LEFT JOIN library_albums AS album ON album.id = media.album_id
      WHERE media.source = 'aurral' AND media.available = 1
-       AND track.monitored = 1
+       AND ${monitoredMediaCondition("media")}
      ORDER BY media.id`,
     )
     .iterate()) {
@@ -272,7 +280,7 @@ async function listUpgradeCandidatesByAlbum({
   const seen = new Set<string>();
   const readOnlyRoots = readOnlyFolderPaths();
   const unclassifiedPaths = downloadTracker.getUnclassifiedDonePaths();
-  for (const job of listCompletedTracks()) {
+  for (const job of listCompletedTracks(readOnlyRoots)) {
     const filePath = path.resolve(job.finalPath);
     if (!shouldCheckJobForUpgrade(job, filePath, owners, seen, readOnlyRoots, isUnmonitored))
       continue;

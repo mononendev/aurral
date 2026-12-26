@@ -2,7 +2,6 @@ import { hasPermission } from "../../../lib/permissions.ts";
 import { randomUUID } from "node:crypto";
 import { staticPlaylistJobs } from "../playlists/playlistJobs.ts";
 import { db } from "../../config/db-sqlite.ts";
-import type { LibraryTracksRow } from "../../db/rows.ts";
 import {
   findSharedTrack,
   parseShareManifest,
@@ -121,24 +120,21 @@ function saveTrack(track: SharedTrack) {
         track.trackNumber || 0,
         track.title,
       );
-  const existing = db
-    .prepare<[string | null], Pick<LibraryTracksRow, "monitored">>(
-      "SELECT monitored FROM library_tracks WHERE identity_key = ?",
-    )
-    .get(identityKey);
   const saved = upsertLibraryTrack({
     identityKey,
     mbid: track.trackMbid,
     title: track.title,
     artistName: track.artistName,
-    monitored: existing?.monitored === 1,
+    monitored: false,
   });
   linkLibraryAlbumTrack({
     albumId: album.id,
     trackId: saved.id,
     trackNumber: track.trackNumber || 0,
     discNumber: track.discNumber,
-    keepPosition: true,
+    monitored: false,
+    position: "keep",
+    saved: true,
   });
   return { artist, album, track: saved };
 }

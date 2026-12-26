@@ -4,7 +4,7 @@ import { clientAddress } from "./middleware/clientAddress.ts";
 import { httpCompress } from "./middleware/compress.ts";
 import { authenticate } from "./middleware/guards.ts";
 import { httpMetrics } from "./middleware/httpMetrics.ts";
-import { rateLimit } from "./middleware/rateLimit.ts";
+import { accountRequestLimit, anonymousRequestLimit, rateLimit } from "./middleware/rateLimit.ts";
 import { createRequestFailureLogger } from "./middleware/requestFailureLogger.ts";
 import type { AppEnv } from "./middleware/requestUser.ts";
 import { corsHeaders, securityHeaders } from "./middleware/security.ts";
@@ -55,8 +55,9 @@ export const app = new Hono<AppEnv>({ strict: false })
   .use(corsHeaders)
   .use(createRequestFailureLogger())
   .use(securityHeaders)
-  .use(rateLimit({ windowMs: FIFTEEN_MINUTES, limit: 5000 }))
+  .use(anonymousRequestLimit)
   .use(authenticate)
+  .use(accountRequestLimit)
   .use("/api/auth/login", signInLimit)
   .use("/api/auth/reauth", signInLimit)
   .use("/api/auth/pair", signInLimit)

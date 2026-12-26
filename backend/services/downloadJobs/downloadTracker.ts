@@ -11,6 +11,7 @@ import type { DownloadSource } from "../download/downloadSource.ts";
 import {
   getQuickSearchSources,
   isAlbumGrabSourceConfigured,
+  isAlbumGrabSourceId,
   isAnyDownloadSourceConfigured,
   upgradeSourceIds,
 } from "../downloadSourceService.ts";
@@ -22,7 +23,9 @@ import {
   stringifyStringListJson,
   type DownloadTrackFields,
 } from "../downloadUtils.ts";
-import { buildTrackDestination } from "../downloadPaths.ts";
+import { buildTrackDestination, isFlowsPath } from "../downloadPaths.ts";
+import { resolveDownloadRoot } from "../downloadFolderConfig.ts";
+import { libraryFolderOwner } from "../libraryFolders.ts";
 import { flowPlaylistConfig } from "../playlists/flowPlaylistConfig.ts";
 import { isPlaylistOwnerActive } from "./playlistOwnerStatus.ts";
 import { isDownloadOwnerProcess, requestDownloadOwner } from "./downloadOwnerClient.ts";
@@ -260,6 +263,9 @@ const selectActiveUpgradeByPathStmt = db.prepare<[string], DownloadJobsRow>(
    WHERE source.final_path = ? AND upgrade.status IN ('pending', 'downloading', 'blocked')
    ORDER BY upgrade.created_at ASC, upgrade.rowid ASC
    LIMIT 1`,
+);
+const hasAvailableLibraryMediaPathStmt = db.prepare<[string], { 1: number }>(
+  `SELECT 1 FROM library_media_files WHERE path = ? AND available = 1 AND source != 'friend' LIMIT 1`,
 );
 const selectByDownloadClientIdStmt = db.prepare<[string], DownloadJobsRow>(
   `SELECT * FROM ${JOBS_TABLE} WHERE download_client_id = ? ORDER BY created_at ASC, rowid ASC`,
@@ -539,7 +545,26 @@ const selectFailedTrackRequestsStmt = db.prepare<[number], DownloadJobsRow>(`
     AND job.request_group_id IS NULL AND job.completed_at <= ? AND job.cancelled_at IS NULL
     AND NOT EXISTS (
       SELECT 1 FROM library_tracks AS track
-      WHERE track.mbid = job.track_mbid AND track.monitored = 0
+      JOIN library_album_tracks AS link ON link.track_id = track.id
+      LEFT JOIN library_albums AS album ON album.id = link.album_id
+      WHERE track.mbid = job.track_mbid
+        AND link.monitored = 0
+        AND (
+          (
+            job.album_mbid IS NOT NULL
+            AND (
+              lower(album.release_group_mbid) = lower(job.album_mbid)
+              OR lower(album.mbid) = lower(job.album_mbid)
+            )
+          )
+          OR (
+            job.album_mbid IS NULL
+            AND NOT EXISTS (
+              SELECT 1 FROM library_album_tracks AS other_link
+              WHERE other_link.track_id = track.id AND other_link.monitored = 1
+            )
+          )
+        )
     )
     AND NOT EXISTS (
       SELECT 1 FROM ${JOBS_TABLE} AS other
@@ -578,6 +603,11 @@ const selectPendingByAlbumMbidStmt = db.prepare<[string], DownloadJobsRow>(
    WHERE album_mbid = ? AND status = 'pending'
    ORDER BY created_at ASC, rowid ASC`,
 );
+const selectFailedByAlbumMbidStmt = db.prepare<[string], DownloadJobsRow>(
+  `SELECT * FROM ${JOBS_TABLE}
+   WHERE album_mbid = ? AND status = 'failed' AND upgrade_for_job_id IS NULL
+   ORDER BY created_at ASC, rowid ASC`,
+);
 const selectActiveUpgradesByAlbumMbidStmt = db.prepare<[string], Pick<DownloadJobsRow, "id">>(
   `SELECT id FROM ${JOBS_TABLE}
    WHERE album_mbid = ? AND upgrade_for_job_id IS NOT NULL
@@ -612,6 +642,20 @@ const parseHeldForReview = (value: string | null) =>
   value ? dbHelpers.readJSON(heldForReviewSchema, value, "held download") : null;
 
 export const jobStatusSchema = v.picklist(JOB_STATUSES);
+
+// A flow track that plays a Library file only links it: only the Library may
+// upgrade or replace that file, so no flow job is ever the source of either.
+export function linksLibraryFileIntoFlow(
+  job: Pick<DownloadJob, "status" | "finalPath" | "playlistId" | "playlistType"> | null | undefined,
+  { downloadRoot, readOnlyRoots }: { downloadRoot?: string; readOnlyRoots?: string[] } = {},
+) {
+  if (job?.status !== "done" || !job.finalPath) return false;
+  const owner = job.playlistId || job.playlistType;
+  if (!owner || !flowPlaylistConfig.getFlows().some((flow) => flow.id === owner)) return false;
+  const root = downloadRoot ?? resolveDownloadRoot();
+  if (isFlowsPath(job.finalPath, root)) return false;
+  return libraryFolderOwner(job.finalPath, { downloadRoot: root, readOnlyRoots }) === "aurral";
+}
 
 function storedJobState(row: Pick<DownloadJobsRow, "status" | "final_path">): DownloadJobState {
   const status = isJobStatus(row.status) ? row.status : "failed";
@@ -942,6 +986,9 @@ const updateHeldForReviewStmt = db.prepare(
   `UPDATE ${JOBS_TABLE} SET held_for_review = ? WHERE id = ?`,
 );
 const updateRequestKindStmt = db.prepare(`UPDATE ${JOBS_TABLE} SET request_kind = ? WHERE id = ?`);
+const updateRequestGroupIdStmt = db.prepare<[string | null, string]>(
+  `UPDATE ${JOBS_TABLE} SET request_group_id = ? WHERE id = ?`,
+);
 const updateAlbumGrabFailuresStmt = db.prepare(
   `UPDATE ${JOBS_TABLE} SET album_grab_failures = ? WHERE id = ?`,
 );
@@ -1177,6 +1224,7 @@ function pendingWorkListenerForProcess() {
 export class DownloadTracker {
   declare enqueuePipeline: (payload: PipelinePayload) => unknown;
   declare slskdDispatched: Set<string>;
+  declare localReplacementPaths: Set<string>;
   declare pendingWorkListener: (() => unknown) | null;
   declare pendingWorkAnnounced: boolean;
 
@@ -1185,6 +1233,7 @@ export class DownloadTracker {
   }: { enqueuePipeline?: (payload: PipelinePayload) => unknown } = {}) {
     this.enqueuePipeline = enqueuePipeline;
     this.slskdDispatched = new Set();
+    this.localReplacementPaths = new Set();
     this.pendingWorkListener = pendingWorkListenerForProcess();
     this.pendingWorkAnnounced = false;
     if (isDownloadOwnerProcess()) this._load();
@@ -1299,6 +1348,13 @@ export class DownloadTracker {
     const job = this.getJob(id);
     if (!job || !["album", "track"].includes(kind)) return false;
     updateRequestKindStmt.run(kind, id);
+    return true;
+  }
+
+  setRequestGroupId(id: string, requestGroupId: string | null) {
+    const job = this.getJob(id);
+    if (!job) return false;
+    updateRequestGroupIdStmt.run(requestGroupId ? String(requestGroupId).trim() || null : null, id);
     return true;
   }
 
@@ -1442,6 +1498,7 @@ export class DownloadTracker {
     job: DownloadJob,
     release: TrackerRelease | null | undefined,
     albumResearchJobIds?: string[],
+    pending = () => this._toJobs(selectPendingByAlbumMbidStmt.all(String(job.albumMbid))),
   ) {
     const none = { members: [] as DownloadJob[], places: new Map<number, string>() };
     if (!release || !job.albumMbid) return none;
@@ -1467,12 +1524,7 @@ export class DownloadTracker {
     if (!fits(job) || (job.upgradeForJobId && !ownerActive(job))) return none;
     const candidates =
       job.requestGroupId || job.upgradeForJobId
-        ? [
-            job,
-            ...this._toJobs(selectPendingByAlbumMbidStmt.all(job.albumMbid)).filter(
-              (entry) => entry.id !== job.id && joins(entry),
-            ),
-          ]
+        ? [job, ...pending().filter((entry) => entry.id !== job.id && joins(entry))]
         : [job];
     const byId = new Map(candidates.map((entry) => [entry.id, entry]));
     const places = mapRequest(release, candidates).wanted;
@@ -1715,7 +1767,8 @@ export class DownloadTracker {
     return attempt;
   }
 
-  enqueueManualSelection(jobId: string, selection: ManualSelection) {
+  async enqueueManualSelection(jobId: string, selection: ManualSelection) {
+    const release = await this._manualPickRelease(jobId, selection);
     const job = this.getJob(jobId);
     if (!job || !isMissingJobStatus(job.status) || job.upgradeForJobId) return false;
     if (job.status === "cancelled") {
@@ -1723,19 +1776,59 @@ export class DownloadTracker {
       restoreDownloadJobCancellations([jobId]);
     }
     try {
-      return this._queueManualPick(job, selection);
+      return db.transaction(() => this._queueManualPick(job, selection, release))();
     } catch {
       this.setFailed(jobId, "Manual download could not be queued");
       return false;
     }
   }
 
-  _queueManualPick(job: DownloadJob, selection: ManualSelection) {
+  // The release a picked album result downloads for a track of an album
+  // request: the one the manual search searched with.
+  async _manualPickRelease(jobId: string, selection: ManualSelection) {
+    const job = this.getJob(jobId);
+    if (!job?.albumMbid || !job.requestGroupId) return null;
+    if (selection.source === "slskd" || !isAlbumGrabSourceId(selection.source)) return null;
+    const { contractSource } = await import("../download/nativeSources.ts");
+    if (contractSource(selection.source)?.tracks) return null;
+    const { attemptRelease } = await import("../releaseResolver.ts");
+    return attemptRelease({}, job);
+  }
+
+  _queueManualPick(
+    job: DownloadJob,
+    selection: ManualSelection,
+    release: TrackerRelease | null = null,
+  ) {
     const payload = buildManualPayload(job, selection);
     if (!this.setPending(job.id, "Manual download queued", { asRetryCycle: false })) return false;
+    const members = release ? this._holdManualPickAlbum(payload, job, release) : [];
     this.markSlskdDispatched(job.id);
     this.enqueuePipeline(payload);
+    this._recordQueuedAlbumGrabMembers(payload, members);
     return true;
+  }
+
+  // The album's other failed tracks of the request join the picked release's
+  // download when the release lists them, judged as they would be once
+  // pending. A track that cannot join is left as it was.
+  _holdManualPickAlbum(payload: PipelinePayload, job: DownloadJob, release: TrackerRelease) {
+    const failed = this._toJobs(selectFailedByAlbumMbidStmt.all(String(job.albumMbid))).filter(
+      (entry) => entry.id !== job.id && entry.requestGroupId === job.requestGroupId,
+    );
+    const asPending = failed.map((entry) => ({
+      ...entry,
+      status: "pending" as const,
+      quickSearchedSources: [],
+    }));
+    const ids = [job.id, ...failed.map((entry) => entry.id)];
+    const { members, places } = this._releaseMembers(job, release, ids, () => asPending);
+    if (members.length < 2) return [];
+    for (const member of members) {
+      if (member.id !== job.id) this.setPending(member.id, member.error);
+    }
+    this._holdForRelease(payload, members, places, release);
+    return members;
   }
 
   async enqueueManualReviewSelection(jobId: string, selection: ManualSelection, blockedAt: number) {
@@ -2021,20 +2114,32 @@ export class DownloadTracker {
     return id;
   }
 
-  ensureLibraryTrackJob(track: DownloadTrackInput, finalPath: string | null | undefined) {
+  ensureLibraryTrackJob(
+    track: DownloadTrackInput,
+    finalPath: string | null | undefined,
+    { requireAvailableMedia = false }: { requireAvailableMedia?: boolean } = {},
+  ) {
     const sourcePath = String(finalPath || "").trim();
     if (!sourcePath) return null;
     const resolvedPath = path.resolve(sourcePath);
-    const existing = this.getDoneByFinalPath(resolvedPath).find((job) => !job.upgradeForJobId);
-    if (existing) return existing;
-
-    const id = this.addJob(
-      { ...track, reason: track.reason || "Aurral library track" },
-      "library",
-      { playlistId: "library" },
-    );
-    if (!id || !this.setDone(id, resolvedPath, track.albumName)) return null;
-    return this.getJob(id);
+    return db
+      .transaction(() => {
+        const existing = this.getDoneByFinalPath(resolvedPath).find(
+          (job) => !job.upgradeForJobId && !linksLibraryFileIntoFlow(job),
+        );
+        if (existing) return existing;
+        if (requireAvailableMedia && !hasAvailableLibraryMediaPathStmt.get(resolvedPath)) {
+          return null;
+        }
+        const id = this.addJob(
+          { ...track, reason: track.reason || "Aurral library track" },
+          "library",
+          { playlistId: "library", saved: true },
+        );
+        if (!id || !this.setDone(id, resolvedPath, track.albumName)) return null;
+        return this.getJob(id);
+      })
+      .immediate();
   }
 
   addJobs(tracks: DownloadTrackInput[], playlistType: string, options: AddJobOptions = {}) {
@@ -2053,13 +2158,53 @@ export class DownloadTracker {
     return row ? this._toJob(row) : null;
   }
 
+  hasActiveLocalReplacement(sourceJob: Pick<DownloadJob, "finalPath"> | null | undefined) {
+    if (!sourceJob?.finalPath) return false;
+    return this.localReplacementPaths.has(path.resolve(sourceJob.finalPath));
+  }
+
+  async isReplacementActive(sourceJob: Pick<DownloadJob, "finalPath"> | null | undefined) {
+    if (!sourceJob?.finalPath) return false;
+    if (this.findActiveUpgradeJob(sourceJob)) return true;
+    if (isDownloadOwnerProcess()) return this.hasActiveLocalReplacement(sourceJob);
+    try {
+      return Boolean(
+        await requestDownloadOwner(
+          "hasActiveLocalReplacement",
+          [path.resolve(sourceJob.finalPath)],
+          { timeoutMs: 5_000, startIfIdle: false },
+        ),
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  async withLocalReplacementReservation<T>(
+    sourceJob: Pick<DownloadJob, "finalPath"> | null | undefined,
+    operation: () => Promise<T>,
+  ): Promise<T | null> {
+    if (!sourceJob?.finalPath) return null;
+    const key = path.resolve(sourceJob.finalPath);
+    if (this.findActiveUpgradeJob(sourceJob) || this.localReplacementPaths.has(key)) return null;
+    this.localReplacementPaths.add(key);
+    try {
+      return await operation();
+    } finally {
+      this.localReplacementPaths.delete(key);
+    }
+  }
+
   getUpgradesForJob(jobId: string) {
     return this._toJobs(selectUpgradesForJobStmt.all(jobId));
   }
 
   addUpgradeJob(sourceJob: DownloadJob | null | undefined) {
     if (!sourceJob?.id || sourceJob.status !== "done") return null;
-    if (this.findActiveUpgradeJob(sourceJob)) return null;
+    if (linksLibraryFileIntoFlow(sourceJob)) return null;
+    if (this.findActiveUpgradeJob(sourceJob) || this.hasActiveLocalReplacement(sourceJob)) {
+      return null;
+    }
     const playlistId = sourceJob.playlistId || sourceJob.playlistType;
     const id = this.addJob(sourceJob, "quality-upgrade", {
       playlistId,
@@ -2085,7 +2230,10 @@ export class DownloadTracker {
 
   addReplacementSearchJob(sourceJob: DownloadJob | null | undefined) {
     if (!sourceJob?.id || sourceJob.status !== "done") return null;
-    if (this.findActiveUpgradeJob(sourceJob)) return null;
+    if (linksLibraryFileIntoFlow(sourceJob)) return null;
+    if (this.findActiveUpgradeJob(sourceJob) || this.hasActiveLocalReplacement(sourceJob)) {
+      return null;
+    }
     const playlistId = sourceJob.playlistId || sourceJob.playlistType;
     const id = this.addJob(sourceJob, "quality-upgrade", {
       playlistId,
@@ -2726,10 +2874,11 @@ export class DownloadTracker {
     id: string,
     source: string | null | undefined,
     key: string | null | undefined,
+    options: { explicit?: boolean } = {},
   ) {
     const job = this.getJob(id);
     if (!job) return false;
-    return recordRejectedSource(job, source, key);
+    return recordRejectedSource(job, source, key, options);
   }
 
   getByPlaylistType(playlistType: string, limit: number | null = null) {
@@ -3059,6 +3208,7 @@ export class DownloadTracker {
     const jobs = this.getAll();
     discardReviewFiles(jobs);
     this.slskdDispatched.clear();
+    this.localReplacementPaths.clear();
     deleteAllStmt.run();
     clearRejectedSources();
     return jobs.length;

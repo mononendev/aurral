@@ -278,10 +278,10 @@ test("cancelling one Library download preserves monitoring and rejects finished 
   assert.equal(getJob(untouched).status, "pending");
   assert.equal(
     db
-      .prepare<unknown[], Pick<LibraryTracksRow, "monitored">>(
-        "SELECT monitored FROM library_tracks WHERE id = ?",
+      .prepare<unknown[], { monitored: number }>(
+        "SELECT monitored FROM library_album_tracks WHERE album_id = ? AND track_id = ?",
       )
-      .get(requireFixture(fixture.tracks[0]).id)?.monitored,
+      .get(fixture.album.id, requireFixture(fixture.tracks[0]).id)?.monitored,
     1,
   );
   const finished = fixture.jobFor(2);
@@ -537,10 +537,10 @@ test("track cancellation finishes while its download provider is not configured"
   assert.equal(cancelled.body.cleanupFailed, false);
   assert.equal(
     db
-      .prepare<unknown[], Pick<LibraryTracksRow, "monitored">>(
-        "SELECT monitored FROM library_tracks WHERE id = ?",
+      .prepare<unknown[], { monitored: number }>(
+        "SELECT monitored FROM library_album_tracks WHERE album_id = ? AND track_id = ?",
       )
-      .get(requireFixture(fixture.tracks[0]).id)?.monitored,
+      .get(fixture.album.id, requireFixture(fixture.tracks[0]).id)?.monitored,
     1,
   );
 });
@@ -1098,11 +1098,16 @@ test("re-requesting an Aurral album waits for a download source and retries canc
     assert.equal(queued.albumStatus.status, "queued");
     assert.equal(queued.jobIds.length, 3);
 
-    downloadTracker.setDownloading(requireFixture(queued.jobIds[0]));
-    downloadTracker.setFailed(requireFixture(queued.jobIds[1]), "No matching source result");
+    const cancelled = requireFixture(queued.jobIds[0]);
+    const failed = requireFixture(queued.jobIds[1]);
+    downloadTracker.recordDeniedSource(cancelled, "ytdlp", "wrong");
+    downloadTracker.recordDeniedSource(failed, "usenet", "album:failed");
+    downloadTracker.recordDeniedSource(failed, "ytdlp", "denied", { explicit: true });
+    downloadTracker.setDownloading(cancelled);
+    downloadTracker.setFailed(failed, "No matching source result");
     await libraryManager.cancelAlbum(album.id, requestUser);
-    assert.equal(getJob(requireFixture(queued.jobIds[0])).status, "cancelled");
-    assert.equal(getJob(requireFixture(queued.jobIds[1])).status, "failed");
+    assert.equal(getJob(cancelled).status, "cancelled");
+    assert.equal(getJob(failed).status, "failed");
 
     const retried = await request();
     assert.deepEqual([...retried.jobIds].sort(), [...queued.jobIds].sort());
@@ -1112,8 +1117,17 @@ test("re-requesting an Aurral album waits for a download source and retries canc
     }
     assert.equal(retried.albumStatus.status, "queued");
 
-    downloadTracker.setFailed(requireFixture(queued.jobIds[0]), "Source failed after retry");
-    assert.equal(getJob(requireFixture(queued.jobIds[0])).status, "failed");
+    assert.deepEqual(getJob(cancelled).deniedRemoteSources ?? [], []);
+    assert.deepEqual(getJob(failed).deniedRemoteSources, [["ytdlp", "denied"]]);
+
+    downloadTracker.recordDeniedSource(failed, "ytdlp", "wrong");
+    downloadTracker.setFailed(failed, "Source failed after retry");
+    await libraryManager.searchAlbumMissingTracks(album.id);
+    assert.equal(getJob(failed).status, "pending");
+    assert.deepEqual(getJob(failed).deniedRemoteSources, [
+      ["ytdlp", "denied"],
+      ["ytdlp", "wrong"],
+    ]);
   } finally {
     downloadWorker.start = originalWorkerStart;
     setDownloadSourceConfigured(false);
@@ -1337,8 +1351,10 @@ test("an album asks for its most common edition and a shorter download leaves it
   );
   assert.equal(
     db
-      .prepare<unknown[], Pick<LibraryTracksRow, "monitored">>(
-        "SELECT monitored FROM library_tracks WHERE mbid = ?",
+      .prepare<unknown[], { monitored: number }>(
+        `SELECT link.monitored FROM library_album_tracks AS link
+         JOIN library_tracks AS track ON track.id = link.track_id
+         WHERE track.mbid = ?`,
       )
       .pluck()
       .get(recording(1)),
@@ -1428,8 +1444,10 @@ test("an album that wants the expanded edition keeps wanting the extra track a d
     ["done", "done", "pending"],
   );
   const missing = db
-    .prepare<unknown[], Pick<LibraryTracksRow, "monitored">>(
-      "SELECT monitored FROM library_tracks WHERE mbid = ?",
+    .prepare<unknown[], { monitored: number }>(
+      `SELECT link.monitored FROM library_album_tracks AS link
+       JOIN library_tracks AS track ON track.id = link.track_id
+       WHERE track.mbid = ?`,
     )
     .get("eeeeeeee-eeee-4eee-8eee-300000000003");
   assert.equal(missing?.monitored, 1);

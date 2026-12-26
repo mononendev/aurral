@@ -77,6 +77,7 @@ export type ArtistsInLibrary = InferResponseType<typeof libraryMiscClient.lookup
 
 export type MonitoringResult = {
   monitored: boolean;
+  albumId?: string;
   cancelledJobIds?: string[];
   cleanupFailed?: boolean;
 };
@@ -511,23 +512,42 @@ export type LibraryArtist = Awaited<ReturnType<typeof fetchLibraryArtist>>;
 
 const fetchLibraryArtistLookup = (
   mbid: string | null | undefined,
-  { signal }: SignalOptions = {},
+  { signal, artistName }: SignalOptions & { artistName?: string | null } = {},
 ) =>
   parseResponse(
     libraryMiscClient.lookup[":mbid"].$get(
-      { param: { mbid: encodeURIComponent(String(mbid)) } },
+      {
+        param: { mbid: encodeURIComponent(String(mbid)) },
+        query: artistName?.trim() ? { artistName: artistName.trim() } : {},
+      },
+      { init: { signal } },
+    ),
+  );
+
+export const fetchLibraryArtistAppearances = (
+  artistId: string | number,
+  { signal }: SignalOptions = {},
+) =>
+  parseResponse(
+    libraryClient.artists[":artistId"].appearances.$get(
+      { param: { artistId: encodeURIComponent(String(artistId)) } },
       { init: { signal } },
     ),
   );
 
 export const lookupArtistInLibrary = (
   mbid: string | null | undefined,
-  { signal, bypassCache = false }: SignalOptions & { bypassCache?: boolean } = {},
+  {
+    signal,
+    bypassCache = false,
+    artistName,
+  }: SignalOptions & { bypassCache?: boolean; artistName?: string | null } = {},
 ) => {
-  if (signal && !bypassCache) return fetchLibraryArtistLookup(mbid, { signal });
+  if (signal && !bypassCache) return fetchLibraryArtistLookup(mbid, { signal, artistName });
   return queryClient.fetchQuery({
     queryKey: queryKeys.libraryLookupDetails(mbid),
-    queryFn: ({ signal: querySignal }) => fetchLibraryArtistLookup(mbid, { signal: querySignal }),
+    queryFn: ({ signal: querySignal }) =>
+      fetchLibraryArtistLookup(mbid, { signal: querySignal, artistName }),
     staleTime: bypassCache ? 0 : 15_000,
   });
 };
@@ -813,12 +833,16 @@ export const setAlbumMonitoring = (
 export const setTrackMonitoring = async (
   trackId: string | number,
   monitored: boolean,
+  albumId?: string | number | null,
 ): Promise<MonitoringResult> => {
   const result = await refreshActiveDownloadsAfter(
     parseResponse(
       libraryTracksClient.tracks[":trackId"].$put({
         param: { trackId: encodeURIComponent(trackId) },
-        json: { monitored },
+        json: {
+          monitored,
+          ...(albumId != null && String(albumId).trim() !== "" && { albumId }),
+        },
       }),
     ),
   );

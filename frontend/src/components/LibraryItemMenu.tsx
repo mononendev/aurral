@@ -18,9 +18,11 @@ import {
 import { Check, ChevronLeft, ChevronRight, MoreVertical } from "./icons";
 import type { To } from "react-router";
 import TooltipButton from "./TooltipButton";
+import { dismissTooltips } from "./tooltip-interaction";
 import { vibrateDevice } from "../utils/browserCapabilities.ts";
 import { DotLoader } from "./DotLoader";
 import RouteLink from "./RouteLink";
+import { PopupBackdrop } from "./PopupBackdrop";
 import { useMediaQuery } from "../hooks/useMediaQuery.ts";
 
 type MenuIcon = ComponentType<{ className?: string }>;
@@ -685,6 +687,7 @@ export const LibraryItemMenu = forwardRef(function LibraryItemMenu(
 
   const openMenu = useCallback(
     (nextAnchor: MenuAnchor) => {
+      dismissTooltips();
       activeMenuCloser?.();
       const closer = () => closeMenu(false);
       registeredCloserRef.current = closer;
@@ -794,13 +797,6 @@ export const LibraryItemMenu = forwardRef(function LibraryItemMenu(
 
   useEffect(() => {
     if (!open) return undefined;
-    const handlePointerDown = (event: PointerEvent) => {
-      const target = event.target instanceof Node ? event.target : null;
-      if (menuRootRef.current?.contains(target) || menuRef.current?.contains(target)) {
-        return;
-      }
-      closeMenu(false);
-    };
     const handleEscape = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       event.preventDefault();
@@ -834,15 +830,19 @@ export const LibraryItemMenu = forwardRef(function LibraryItemMenu(
           bottom: rect.bottom,
         });
     };
-    document.addEventListener("pointerdown", handlePointerDown);
     document.addEventListener("keydown", handleEscape, true);
     window.addEventListener("resize", closeOnViewportChange);
-    window.addEventListener("scroll", handleScroll, true);
+    // Defer scroll listener past the current frame so a focus-triggered scroll from right-click doesn't immediately close the menu.
+    let scrollListening = false;
+    const scrollFrameId = window.requestAnimationFrame(() => {
+      scrollListening = true;
+      window.addEventListener("scroll", handleScroll, true);
+    });
     return () => {
-      document.removeEventListener("pointerdown", handlePointerDown);
+      window.cancelAnimationFrame(scrollFrameId);
       document.removeEventListener("keydown", handleEscape, true);
       window.removeEventListener("resize", closeOnViewportChange);
-      window.removeEventListener("scroll", handleScroll, true);
+      if (scrollListening) window.removeEventListener("scroll", handleScroll, true);
     };
   }, [anchor, closeMenu, open, openSubmenuId]);
 
@@ -979,45 +979,48 @@ export const LibraryItemMenu = forwardRef(function LibraryItemMenu(
       ) : null}
       {open && position
         ? createPortal(
-            <div
-              ref={menuRef}
-              className={`native-library-item-menu__panel${submenuSide === "left" ? " is-submenu-left" : ""}`}
-              role="menu"
-              aria-label={activeMobileSubmenu ? activeMobileSubmenu.label : menuLabel}
-              tabIndex={-1}
-              style={{ left: position.left, top: position.top }}
-              onClick={(event) => event.stopPropagation()}
-              onKeyDown={handleMenuKeyDown}
-            >
-              <MenuContent render={content} closeMenu={closeMenu}>
-                {activeMobileSubmenu ? (
-                  <MobileSubmenuView
-                    submenu={activeMobileSubmenu}
-                    pendingAction={pendingAction}
-                    onBack={() => setOpenSubmenuId(null)}
-                    closeMenu={closeMenu}
-                    onAction={handleAction}
-                  />
-                ) : (
-                  items.map((item) => (
-                    <LibraryMenuItemRow
-                      key={item.id}
-                      item={item}
+            <>
+              <PopupBackdrop onClose={() => closeMenu(false)} closeOnEscape={false} />
+              <div
+                ref={menuRef}
+                className={`native-library-item-menu__panel${submenuSide === "left" ? " is-submenu-left" : ""}`}
+                role="menu"
+                aria-label={activeMobileSubmenu ? activeMobileSubmenu.label : menuLabel}
+                tabIndex={-1}
+                style={{ left: position.left, top: position.top }}
+                onClick={(event) => event.stopPropagation()}
+                onKeyDown={handleMenuKeyDown}
+              >
+                <MenuContent render={content} closeMenu={closeMenu}>
+                  {activeMobileSubmenu ? (
+                    <MobileSubmenuView
+                      submenu={activeMobileSubmenu}
                       pendingAction={pendingAction}
-                      openSubmenuId={openSubmenuId}
-                      onHoverSubmenu={isMobile ? undefined : setOpenSubmenuId}
-                      onOpenSubmenu={(id) => {
-                        setOpenSubmenuId(id);
-                        if (!isMobile) focusSubmenuFirstItem(id);
-                      }}
-                      onHoverLeaf={() => setOpenSubmenuId(null)}
+                      onBack={() => setOpenSubmenuId(null)}
                       closeMenu={closeMenu}
                       onAction={handleAction}
                     />
-                  ))
-                )}
-              </MenuContent>
-            </div>,
+                  ) : (
+                    items.map((item) => (
+                      <LibraryMenuItemRow
+                        key={item.id}
+                        item={item}
+                        pendingAction={pendingAction}
+                        openSubmenuId={openSubmenuId}
+                        onHoverSubmenu={isMobile ? undefined : setOpenSubmenuId}
+                        onOpenSubmenu={(id) => {
+                          setOpenSubmenuId(id);
+                          if (!isMobile) focusSubmenuFirstItem(id);
+                        }}
+                        onHoverLeaf={() => setOpenSubmenuId(null)}
+                        closeMenu={closeMenu}
+                        onAction={handleAction}
+                      />
+                    ))
+                  )}
+                </MenuContent>
+              </div>
+            </>,
             document.body,
           )
         : null}

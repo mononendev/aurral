@@ -26,11 +26,13 @@ import {
 } from "../../../lib/flows.ts";
 import {
   buildCoreTrackIdentity,
+  buildPlaylistTrackIdentity,
   dedupePlaylistTracks,
   filterMissingPlaylistTracks,
   tracksShareMembership,
   type PlaylistTrack,
   type PlaylistTrackInput,
+  type SourceAddedAt,
 } from "./playlistTracks.ts";
 import { hasPermission } from "../../../lib/permissions.ts";
 import type { RequestUser } from "../../middleware/requestUser.ts";
@@ -518,7 +520,7 @@ const insertTracksBatchStmt = db.prepare<[string, string]>(`
     membership_id, playlist_id, position, library_track_id, library_album_id,
     canonical_job_id, artist_name, track_name, album_name, artist_mbid, album_mbid,
     track_mbid, release_mbid, release_year, duration_ms, track_number, disc_number,
-    artist_aliases_json, reason, added_by_user_id, smart_pending
+    artist_aliases_json, reason, added_by_user_id, smart_pending, added_at
   )
   SELECT
     json_extract(value, '$.membershipId'),
@@ -541,7 +543,8 @@ const insertTracksBatchStmt = db.prepare<[string, string]>(`
     json_extract(value, '$.artistAliasesJson'),
     json_extract(value, '$.reason'),
     json_extract(value, '$.addedByUserId'),
-    json_extract(value, '$.smartPending')
+    json_extract(value, '$.smartPending'),
+    json_extract(value, '$.addedAt')
   FROM json_each(?)
 `);
 const deletePlaylistStmt = db.prepare<[string]>("DELETE FROM playlists WHERE id = ?");
@@ -574,6 +577,11 @@ const linkLibraryTrackForJobStmt = db.prepare<[number, number | null, string]>(`
   SET library_track_id = ?, library_album_id = coalesce(?, library_album_id)
   WHERE canonical_job_id = ?
 `);
+const replaceLibraryTrackForJobStmt = db.prepare<[number, number | null, string]>(`
+  UPDATE playlist_tracks
+  SET library_track_id = ?, library_album_id = ?
+  WHERE canonical_job_id = ?
+`);
 const reconcileUnlinkedLibraryTracksStmt = db.prepare(`
   UPDATE playlist_tracks
   SET library_track_id = (
@@ -603,6 +611,41 @@ const reconcileUnlinkedLibraryTracksStmt = db.prepare(`
       JOIN library_media_files AS media ON media.path = job.final_path AND media.available = 1
       WHERE job.id = playlist_tracks.canonical_job_id AND job.final_path IS NOT NULL
     )
+`);
+const mediaFileAtLibraryRowsStmt = db.prepare<[number, number], { 1: number }>(
+  `SELECT 1 FROM library_media_files
+   WHERE track_id = ? AND album_id = ? AND available = 1 AND source NOT IN ('flow', 'friend')
+   LIMIT 1`,
+);
+const mediaFileAtLibraryTrackStmt = db.prepare<[number], { 1: number }>(
+  `SELECT 1 FROM library_media_files
+   WHERE track_id = ? AND available = 1 AND source NOT IN ('flow', 'friend')
+   LIMIT 1`,
+);
+const moveRefiledPlaylistTracksStmt = db.prepare<[number, number, number, number]>(`
+  UPDATE playlist_tracks
+  SET library_track_id = ?, library_album_id = ?
+  WHERE library_track_id = ? AND library_album_id = ?
+`);
+const moveRefiledUnpinnedPlaylistTracksStmt = db.prepare<[number, number]>(`
+  UPDATE playlist_tracks
+  SET library_track_id = ?
+  WHERE library_track_id = ? AND library_album_id IS NULL
+`);
+const repointPlaylistTrackStmt = db.prepare<[number, number]>(`
+  UPDATE playlist_tracks
+  SET library_track_id = ?
+  WHERE library_track_id = ?
+`);
+const repointPlaylistAlbumTrackStmt = db.prepare<[number, number, number]>(`
+  UPDATE playlist_tracks
+  SET library_track_id = ?
+  WHERE library_track_id = ? AND library_album_id = ?
+`);
+const repointPlaylistAlbumStmt = db.prepare<[number, number]>(`
+  UPDATE playlist_tracks
+  SET library_album_id = ?
+  WHERE library_album_id = ?
 `);
 
 function rowToFlow(row: FlowsRow): FlowConfig {
@@ -644,6 +687,7 @@ function rowOptionalTrackFields(row: PlaylistTracksRow) {
     ...(row.library_track_id != null && { libraryTrackId: row.library_track_id }),
     ...(row.library_album_id != null && { libraryAlbumId: row.library_album_id }),
     ...(row.added_by_user_id != null && { addedByUserId: row.added_by_user_id }),
+    ...(row.added_at != null && { addedAt: row.added_at }),
   };
 }
 
@@ -856,6 +900,7 @@ function writeStaticPlaylistRow(playlist: StaticPlaylist, position: number, wasE
         artistAliasesJson: JSON.stringify(track.artistAliases),
         reason: track.reason,
         addedByUserId: track.addedByUserId ?? null,
+        addedAt: track.addedAt ?? null,
       };
     });
     insertTracksBatchStmt.run(playlist.id, JSON.stringify(batch));
@@ -911,6 +956,27 @@ const canUserAccessOwnerScopedEntity = (user: AccessUser, ownerUserId: number | 
 
 const addedBy = (playlist: StaticPlaylist, actorUserId: number | null | undefined) =>
   actorUserId != null && actorUserId !== playlist.ownerUserId ? actorUserId : null;
+
+// Only the store sets addedAt, and it never reads one from its input.
+const addedAtFor = (
+  previous: { addedAt?: number } | undefined,
+  sourceAddedAt: SourceAddedAt | undefined,
+  now: number,
+) => {
+  if (previous?.addedAt) return previous.addedAt;
+  if (typeof sourceAddedAt === "number") return sourceAddedAt;
+  if (sourceAddedAt === "unknown" || previous) return undefined;
+  return now;
+};
+
+const stampAddedAt = <T extends { addedAt?: number; sourceAddedAt?: SourceAddedAt }>(
+  previous: { addedAt?: number } | undefined,
+  { addedAt: _, sourceAddedAt, ...track }: T,
+  now: number,
+) => {
+  const addedAt = addedAtFor(previous, sourceAddedAt, now);
+  return { ...track, ...(addedAt && { addedAt }) };
+};
 
 const isOwnedByUser = (entity: OwnedEntity | null | undefined, userId: number | null) =>
   Number(entity?.ownerUserId) === Number(userId);
@@ -980,19 +1046,31 @@ function mergeStaticPlaylistTracks(
   incomingTracks: PlaylistTrackInput[],
   actorUserId: number | null | undefined,
 ) {
+  const now = Date.now();
+  // Both exact and core matches share this prefix, even when a tag contains the separator.
+  const artistAndTitle = (track: PlaylistTrack) =>
+    buildPlaylistTrackIdentity(track).split("\u0001", 2).join("\u0001");
+  const candidates = Map.groupBy(current.tracks, artistAndTitle);
   return dedupePlaylistTracks(incomingTracks).map((track) => {
-    const previous = current.tracks.find(
-      (entry) =>
-        entry.canonicalJobId === track.canonicalJobId && tracksShareMembership(entry, track),
+    const previous = candidates
+      .get(artistAndTitle(track))
+      ?.find(
+        (entry) =>
+          entry.canonicalJobId === track.canonicalJobId && tracksShareMembership(entry, track),
+      );
+    return stampAddedAt(
+      previous,
+      {
+        ...track,
+        libraryTrackId: track.libraryTrackId ?? previous?.libraryTrackId,
+        libraryAlbumId: track.libraryAlbumId ?? previous?.libraryAlbumId,
+        membershipId: previous?.membershipId || randomUUID(),
+        addedByUserId:
+          track.addedByUserId ??
+          (previous ? previous.addedByUserId : addedBy(current, actorUserId)),
+      },
+      now,
     );
-    return {
-      ...track,
-      libraryTrackId: track.libraryTrackId ?? previous?.libraryTrackId,
-      libraryAlbumId: track.libraryAlbumId ?? previous?.libraryAlbumId,
-      membershipId: previous?.membershipId || randomUUID(),
-      addedByUserId:
-        track.addedByUserId ?? (previous ? previous.addedByUserId : addedBy(current, actorUserId)),
-    };
   });
 }
 
@@ -1028,8 +1106,83 @@ export const flowPlaylistConfig = {
     return result.changes;
   },
 
+  replaceLibraryTrackForJob(
+    canonicalJobId: string | null | undefined,
+    libraryTrackId: number | null | undefined,
+    libraryAlbumId: number | null | undefined = null,
+    { invalidateCache = true }: { invalidateCache?: boolean } = {},
+  ) {
+    const jobId = String(canonicalJobId || "").trim();
+    if (!jobId || !libraryTrackId || !hasLibraryTrackStmt.get(libraryTrackId)) return 0;
+    const validAlbumId =
+      libraryAlbumId && hasLibraryAlbumStmt.get(libraryAlbumId) ? libraryAlbumId : null;
+    const result = replaceLibraryTrackForJobStmt.run(libraryTrackId, validAlbumId, jobId);
+    if (result.changes > 0) {
+      bumpRevisionStmt.run();
+      if (invalidateCache) invalidateFlowPlaylistConfigCache();
+    }
+    return result.changes;
+  },
+
   reconcileUnlinkedLibraryTracks() {
     const result = reconcileUnlinkedLibraryTracksStmt.run();
+    if (result.changes > 0) {
+      bumpRevisionStmt.run();
+      invalidateFlowPlaylistConfigCache();
+    }
+    return result.changes;
+  },
+
+  moveRefiledLibraryFileReferences({
+    fromTrackId,
+    fromAlbumId,
+    toTrackId,
+    toAlbumId,
+  }: {
+    fromTrackId: number;
+    fromAlbumId: number | null;
+    toTrackId: number;
+    toAlbumId: number;
+  }) {
+    let changes = 0;
+    if (
+      fromAlbumId != null &&
+      (fromTrackId !== toTrackId || fromAlbumId !== toAlbumId) &&
+      !mediaFileAtLibraryRowsStmt.get(fromTrackId, fromAlbumId)
+    ) {
+      changes += moveRefiledPlaylistTracksStmt.run(
+        toTrackId,
+        toAlbumId,
+        fromTrackId,
+        fromAlbumId,
+      ).changes;
+    }
+    if (fromTrackId !== toTrackId && !mediaFileAtLibraryTrackStmt.get(fromTrackId)) {
+      changes += moveRefiledUnpinnedPlaylistTracksStmt.run(toTrackId, fromTrackId).changes;
+    }
+    if (changes > 0) {
+      bumpRevisionStmt.run();
+      invalidateFlowPlaylistConfigCache();
+    }
+    return changes;
+  },
+
+  repointLibraryTrack(fromTrackId: number, toTrackId: number, albumId?: number | null) {
+    if (fromTrackId === toTrackId) return 0;
+    const result =
+      albumId != null
+        ? repointPlaylistAlbumTrackStmt.run(toTrackId, fromTrackId, albumId)
+        : repointPlaylistTrackStmt.run(toTrackId, fromTrackId);
+    if (result.changes > 0) {
+      bumpRevisionStmt.run();
+      invalidateFlowPlaylistConfigCache();
+    }
+    return result.changes;
+  },
+
+  repointLibraryAlbum(fromAlbumId: number, toAlbumId: number) {
+    if (fromAlbumId === toAlbumId) return 0;
+    const result = repointPlaylistAlbumStmt.run(toAlbumId, fromAlbumId);
     if (result.changes > 0) {
       bumpRevisionStmt.run();
       invalidateFlowPlaylistConfigCache();
@@ -1358,6 +1511,7 @@ export const flowPlaylistConfig = {
     recordHistory?: boolean;
   }) {
     const normalizedOwnerUserId = normalizeOwnerUserId(ownerUserId);
+    const now = Date.now();
     const playlist = normalizeStaticPlaylist({
       id: String(id || "").trim() || randomUUID(),
       name,
@@ -1369,10 +1523,13 @@ export const flowPlaylistConfig = {
       description: trimmedOrNull(description) || resolvePresetDescription(discoverPresetId),
       recordHistory,
       tracks: tracks.map((track) => ({ ...track, addedByUserId: null })),
-      importedAt: Date.now(),
-      createdAt: Date.now(),
+      importedAt: now,
+      createdAt: now,
     });
-    const saved = saveStaticPlaylistTx(playlist);
+    const saved = saveStaticPlaylistTx({
+      ...playlist,
+      tracks: playlist.tracks.map((track) => stampAddedAt(undefined, track, now)),
+    });
     emitPluginEvent("playlist.created", {
       playlist: {
         id: saved.id,
@@ -1391,11 +1548,14 @@ export const flowPlaylistConfig = {
   ) {
     const current = this.getStaticPlaylist(playlistId);
     if (!current) return null;
-    const appendedTracks = filterMissingPlaylistTracks(current.tracks, tracks).map((track) => ({
-      ...track,
-      membershipId: randomUUID(),
-      addedByUserId: addedBy(current, actorUserId),
-    }));
+    const now = Date.now();
+    const appendedTracks = filterMissingPlaylistTracks(current.tracks, tracks).map((track) =>
+      stampAddedAt(
+        undefined,
+        { ...track, membershipId: randomUUID(), addedByUserId: addedBy(current, actorUserId) },
+        now,
+      ),
+    );
     const next = stampEdit(
       current,
       normalizeStaticPlaylist({

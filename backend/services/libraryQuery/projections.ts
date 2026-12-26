@@ -11,6 +11,7 @@ import {
   buildLibraryFromRows,
   CANONICAL_FROM,
   CANONICAL_SELECT,
+  getPageTotal,
   getScopedLibrary,
   libraryArtistOrder,
   MAX_ARTIST_PROJECTION_PAGE_SIZE,
@@ -728,6 +729,7 @@ function normalizeTrackOwnershipReference(
 function queryOwnershipBatch(
   batch: LibraryTrackOwnershipReference[],
   sourceFilter: string | null,
+  excludedSources: readonly string[],
   ownedMbids: Set<string>,
   ownedNames: Set<string>,
   ownedUntaggedNames: Set<string>,
@@ -735,6 +737,10 @@ function queryOwnershipBatch(
   const conditions: string[] = [];
   const parameters: unknown[] = [];
   appendMediaScope(conditions, parameters, sourceFilter, true);
+  if (excludedSources.length) {
+    conditions.push(`media.source NOT IN (${excludedSources.map(() => "?").join(", ")})`);
+    parameters.push(...excludedSources);
+  }
 
   const mbids = [
     ...new Set(batch.flatMap((reference) => (reference.trackMbid ? [reference.trackMbid] : []))),
@@ -786,9 +792,19 @@ function queryOwnershipBatch(
 
 export function getLibraryTrackOwnershipBatch(
   tracks: LibraryTrackOwnershipInput[] | null | undefined,
-  { source = null }: { source?: string | null } = {},
+  {
+    source = null,
+    excludeSources = [],
+  }: { source?: string | null; excludeSources?: readonly string[] } = {},
 ) {
   const sourceFilter = normalizeSource(source);
+  const excludedSources = [
+    ...new Set(
+      excludeSources
+        .map((value) => normalizeSource(value))
+        .filter((value): value is string => Boolean(value)),
+    ),
+  ];
   const references = (Array.isArray(tracks) ? tracks : []).map(normalizeTrackOwnershipReference);
   const uniqueReferences = new Map<string, LibraryTrackOwnershipReference>();
   for (const reference of references) {
@@ -805,6 +821,7 @@ export function getLibraryTrackOwnershipBatch(
     queryOwnershipBatch(
       values.slice(index, index + TRACK_OWNERSHIP_BATCH_SIZE),
       sourceFilter,
+      excludedSources,
       ownedMbids,
       ownedNames,
       ownedUntaggedNames,
@@ -825,18 +842,26 @@ export function getLibraryTrackOwnershipBatch(
 
 export function getLibraryTrackCount({ source = null, availableOnly = false }: LibraryScope = {}) {
   const sourceFilter = normalizeSource(source);
+  if (availableOnly === true && sourceFilter === null) {
+    return getPageTotal(
+      `SELECT COUNT(DISTINCT album_track.track_id) AS total
+       FROM library_media_files AS media
+       JOIN library_album_tracks AS album_track
+         ON album_track.track_id = media.track_id
+         AND ${albumMediaCondition("media", "album_track")}
+       WHERE media.available = 1`,
+      [],
+    );
+  }
   const conditions: string[] = [];
   const parameters: unknown[] = [];
   appendMediaScope(conditions, parameters, sourceFilter, availableOnly);
   const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
-  return Number(
-    db
-      .prepare<unknown[], { total: number }>(
-        `SELECT COUNT(DISTINCT track.id) AS total
+  return getPageTotal(
+    `SELECT COUNT(DISTINCT track.id) AS total
      ${CANONICAL_FROM}
      ${where}`,
-      )
-      .get(...parameters)?.total || 0,
+    parameters,
   );
 }
 

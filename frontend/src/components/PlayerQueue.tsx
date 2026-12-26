@@ -1,3 +1,4 @@
+import { GUEST } from "../utils/server.ts";
 import ArtworkImage from "./ArtworkImage";
 import {
   lazy,
@@ -15,8 +16,10 @@ import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { SortableList } from "./SortableList";
 import { GripVertical, ListMusic, Music, Plus, X } from "./icons";
-import { LibraryItemMenu } from "./LibraryItemMenu";
-import { usePluginActions } from "../hooks/usePluginActions.ts";
+import { MusicItemMenu, type MusicMenu } from "./MusicItemMenu";
+import { queueEntryToSong, useSongMenu } from "./TrackActions";
+import type { FavoriteControl } from "./FavoriteButton";
+import { useTrackFavorites } from "../hooks/useTrackFavorites";
 import {
   useAudioQueue,
   useAudioQueueActions,
@@ -90,6 +93,8 @@ interface QueueRowProps {
   measureRef?: (node: HTMLElement | null) => void;
   pinnedTop?: number;
   addedBy?: LoungeAddedBy | null;
+  menu: MusicMenu;
+  favorite?: FavoriteControl | null;
   onPlay: (index: number) => void;
   onRemove: (entryId: string) => void;
 }
@@ -125,6 +130,8 @@ const QueueRow = memo(function QueueRow({
   measureRef,
   pinnedTop,
   addedBy,
+  menu,
+  favorite,
   onPlay,
   onRemove,
 }: QueueRowProps) {
@@ -137,9 +144,6 @@ const QueueRow = memo(function QueueRow({
     transition,
     isDragging,
   } = useSortable({ id: track.entryId });
-  const pluginItems = usePluginActions();
-  const trackPluginItems =
-    track.libraryTrackId != null ? pluginItems("track", { trackIds: [track.libraryTrackId] }) : [];
   const title = track.title || "Track";
   const setRefs = useCallback(
     (node: HTMLLIElement | null) => {
@@ -163,12 +167,14 @@ const QueueRow = memo(function QueueRow({
     <li
       ref={setRefs}
       data-index={itemIndex}
+      data-library-menu-target
       className={`player-queue__item${isDragging ? " is-dragging" : ""}`}
       style={style}
     >
       <button
         type="button"
         ref={setActivatorNodeRef}
+        data-drag-handle
         className="player-queue__handle"
         aria-label={`Reorder ${title}`}
         {...attributes}
@@ -183,13 +189,12 @@ const QueueRow = memo(function QueueRow({
           <QueueRowArtist artist={playbackSubtitle(track, track.artist)} addedBy={addedBy} />
         </span>
       </button>
-      {trackPluginItems.length > 0 ? (
-        <LibraryItemMenu
-          items={trackPluginItems}
-          label={`Plugin actions for ${title}`}
-          triggerClassName="player-queue__remove"
-        />
-      ) : null}
+      <MusicItemMenu
+        label={title}
+        {...menu}
+        favorite={favorite}
+        triggerClassName="player-queue__remove"
+      />
       <TooltipButton
         title="Remove from queue"
         aria-label={`Remove ${title} from queue`}
@@ -211,6 +216,7 @@ interface QueueListProps {
 const QueueList = memo(function QueueList({ entries, className = "", onReorder }: QueueListProps) {
   const { skipTo, removeFromQueue } = useAudioQueueActions();
   const { addedByEntryId } = useLounge();
+  const songMenu = useSongMenu();
   const [listNode, setListNode] = useState<HTMLOListElement | null>(null);
   const [scrollElement, setScrollElement] = useState<HTMLElement | null>(null);
   const [scrollMargin, setScrollMargin] = useState(0);
@@ -280,6 +286,10 @@ const QueueList = memo(function QueueList({ entries, className = "", onReorder }
   });
 
   const virtualItems = windowed ? virtualizer.getVirtualItems() : [];
+  const visibleIndexes = windowed ? virtualItems.map((item) => item.index) : undefined;
+  const tracks = useMemo(() => entries.map(({ track }) => track), [entries]);
+  const favoriteFor = useTrackFavorites(tracks, visibleIndexes);
+  const menuFor = (track: QueueTrack) => songMenu(queueEntryToSong(track), track).menu;
   const pinned = virtualItems.find(
     (item) =>
       item.index === pickedIndex &&
@@ -327,6 +337,12 @@ const QueueList = memo(function QueueList({ entries, className = "", onReorder }
                   measureRef={measureRef}
                   pinnedTop={pinned?.index === item.index ? pinned.start - scrollMargin : undefined}
                   addedBy={addedByEntryId.get(entry.track.entryId)}
+                  menu={menuFor(entry.track)}
+                  favorite={
+                    entry.track.isPreview && !entry.track.favoriteId
+                      ? null
+                      : favoriteFor(entry.track)
+                  }
                   onPlay={skipTo}
                   onRemove={removeFromQueue}
                 />
@@ -338,6 +354,10 @@ const QueueList = memo(function QueueList({ entries, className = "", onReorder }
                 track={entry.track}
                 queueIndex={entry.index}
                 addedBy={addedByEntryId.get(entry.track.entryId)}
+                menu={menuFor(entry.track)}
+                favorite={
+                  entry.track.isPreview && !entry.track.favoriteId ? null : favoriteFor(entry.track)
+                }
                 onPlay={skipTo}
                 onRemove={removeFromQueue}
               />
@@ -357,6 +377,7 @@ function queuePlaylistTracks(tracks: QueueTrack[]) {
       normalizePlaylistTrackEntry({
         artistName: track.artist ?? "",
         trackName: track.title ?? "",
+        artworkUrl: track.artwork,
         albumName: track.album,
         artistMbid: track.artistMbid,
         albumMbid: track.albumMbid,
@@ -414,6 +435,37 @@ function PlayingFromSource({
   );
 }
 
+function AutoplayQueue({ entries, onReorder }: QueueListProps) {
+  const { autoplayEnabled, setAutoplayEnabled } = useAudioQueue();
+  const autoplayHeadingId = useId();
+  const autoplayToggleId = useId();
+  return (
+    <section className="player-queue__section" aria-labelledby={autoplayHeadingId}>
+      <div className="player-queue__section-header player-queue__autoplay-row">
+        <h3 id={autoplayHeadingId} className="player-queue__heading">
+          <label className="player-queue__autoplay-label" htmlFor={autoplayToggleId}>
+            Autoplay
+          </label>
+        </h3>
+        <PillToggle
+          id={autoplayToggleId}
+          className="player-queue__autoplay-toggle"
+          checked={autoplayEnabled}
+          onChange={(event) => setAutoplayEnabled(event.target.checked)}
+          aria-label="Autoplay similar music when the queue ends"
+        />
+      </div>
+      {entries.length > 0 ? (
+        <QueueList
+          entries={entries}
+          className="player-queue__list--autoplay"
+          onReorder={onReorder}
+        />
+      ) : null}
+    </section>
+  );
+}
+
 export function UpNextQueue({
   className = "",
   showOrigin = false,
@@ -424,20 +476,11 @@ export function UpNextQueue({
   onOriginNavigate?: () => void;
 }) {
   const audio = useAudioQueue();
-  const {
-    activeSource,
-    upcoming,
-    reorderUpcoming,
-    clearUpcoming,
-    autoplayEnabled,
-    setAutoplayEnabled,
-  } = audio;
+  const { activeSource, upcoming, reorderUpcoming, clearUpcoming } = audio;
   const { lounge, role } = useLounge();
   const { hasPermission } = useAuth();
   const { addToast } = useToast();
   const headingId = useId();
-  const autoplayHeadingId = useId();
-  const autoplayToggleId = useId();
   const queued = useMemo(() => upcoming.filter(({ track }) => !isAutoplayEntry(track)), [upcoming]);
   const autoplayed = useMemo(
     () => upcoming.filter(({ track }) => isAutoplayEntry(track)),
@@ -508,29 +551,7 @@ export function UpNextQueue({
           <QueueList entries={queued} onReorder={reorderQueued} />
         )}
       </section>
-      <section className="player-queue__section" aria-labelledby={autoplayHeadingId}>
-        <div className="player-queue__section-header player-queue__autoplay-row">
-          <h3 id={autoplayHeadingId} className="player-queue__heading">
-            <label className="player-queue__autoplay-label" htmlFor={autoplayToggleId}>
-              Autoplay
-            </label>
-          </h3>
-          <PillToggle
-            id={autoplayToggleId}
-            className="player-queue__autoplay-toggle"
-            checked={autoplayEnabled}
-            onChange={(event) => setAutoplayEnabled(event.target.checked)}
-            aria-label="Autoplay similar music when the queue ends"
-          />
-        </div>
-        {autoplayed.length > 0 ? (
-          <QueueList
-            entries={autoplayed}
-            className="player-queue__list--autoplay"
-            onReorder={reorderAutoplayed}
-          />
-        ) : null}
-      </section>
+      {!GUEST && <AutoplayQueue entries={autoplayed} onReorder={reorderAutoplayed} />}
     </div>
   );
 }

@@ -19,6 +19,7 @@ import {
 import { isVariousArtistsCredit } from "../../../lib/artistCredit.ts";
 import { implausibleBitrateKbps } from "./candidateNormalizer.ts";
 import type { NameList, ReleaseTrack } from "./semanticPolicy.ts";
+import { MAX_DURATION_GAP_MS } from "../../../lib/trackMatching.ts";
 import { UUID_REGEX } from "../../../lib/uuid.ts";
 import { isrcKey } from "../importLists/catalogueIds.ts";
 
@@ -35,7 +36,7 @@ type MatchPolicy = {
 
 export const MATCH_POLICY: MatchPolicy = Object.freeze({
   version: "aurral-native-6",
-  maxDurationGapMs: 10000,
+  maxDurationGapMs: MAX_DURATION_GAP_MS,
   selectedDurationGapMs: 2000,
   minTitleSimilarity: 0.7,
   minArtistSimilarity: 0.9,
@@ -242,6 +243,8 @@ function variants(title: string | null | undefined) {
   return found;
 }
 
+const BRACKETED_GUEST_CREDIT = /\s*[([]\s*(?:feat\.?|ft\.?|featuring|with)\s[^)\]]*[)\]]/giu;
+
 function stripMatchTitleNoise(title: string | null | undefined) {
   const raw = String(title || "").trim();
   const withoutPromo = raw.replace(/[([]([^)\]]*)[)\]]/gu, (group: string, inner: string) =>
@@ -250,6 +253,7 @@ function stripMatchTitleNoise(title: string | null | undefined) {
   const base = withoutPromo.trim() ? withoutPromo : raw;
   return withoutFeaturedArtists(
     base
+      .replace(BRACKETED_GUEST_CREDIT, " ")
       .replace(
         /\s*[[(][^\])]*\b(?:live|remix|acoustic|instrumental|demo|edit|karaoke|cover|nightcore|mix|mono|stereo|remaster(?:ed)?|feat\.?|ft\.?|featuring|official audio|official video|visualizer|lyrics|album version|original version|bonus|hidden track)\b[^\])]*[\])]/giu,
         "",
@@ -1043,7 +1047,7 @@ const holdsWords = (outer: string[], inner: string[]) =>
 
 export const withoutGuests = (title: string | null | undefined) =>
   String(title || "")
-    .replace(/\s*[([]\s*(?:feat\.?|ft\.?|featuring|with)\s[^)\]]*[)\]]/giu, " ")
+    .replace(BRACKETED_GUEST_CREDIT, " ")
     .replace(/\s(?:feat\.?|ft\.?|featuring)\s[^([\-–—]*/giu, " ");
 
 // A guest's name, such as "feat. Live", says nothing about the version.

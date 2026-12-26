@@ -613,6 +613,9 @@ test("manual Search lists a plugin's results, passes the text a plugin asks for,
     id: "plugin:tapes",
     label: "Tapes",
     source: "plugin:tapes",
+    kind: "track",
+    defaultQuery: "",
+    supportsUrl: false,
     input: null,
   });
   assert.deepEqual(
@@ -648,7 +651,7 @@ test("manual Search lists a plugin's results, passes the text a plugin asks for,
     jobId,
     actorId: "user",
   });
-  assert.ok(downloadTracker.enqueueManualSelection(jobId, selection));
+  assert.ok(await downloadTracker.enqueueManualSelection(jobId, selection));
   let payload: v.InferOutput<typeof pipelinePayloadSchema> | null = v.parse(
     pipelinePayloadSchema,
     downloadPipelineQueue.list().find((row) => row.payload?.jobId === jobId)?.payload,

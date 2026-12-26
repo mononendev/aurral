@@ -1,3 +1,4 @@
+import { GUEST } from "../utils/server.ts";
 import {
   lazy,
   Suspense,
@@ -23,14 +24,23 @@ const RAIL_WIDTH_MIN = 288;
 const RAIL_WIDTH_MAX = 480;
 const RAIL_WIDTH_DEFAULT = 352;
 
-export const PANEL_VIEWS = [
+const views = [
   { id: "now", label: "Now" },
   { id: "queue", label: "Queue" },
   { id: "lyrics", label: "Lyrics" },
   { id: "friends", label: "Friends" },
 ] as const;
 
-export type PlayerPanelView = (typeof PANEL_VIEWS)[number]["id"];
+export type PlayerPanelView = (typeof views)[number]["id"];
+export const PANEL_VIEWS = GUEST ? views.filter(({ id }) => id === "now" || id === "queue") : views;
+
+export function togglePlayerRailState(
+  current: { open: boolean; view: PlayerPanelView },
+  target: PlayerPanelView,
+): { open: boolean; view: PlayerPanelView } {
+  if (current.open && current.view === target) return { open: false, view: current.view };
+  return { open: true, view: target };
+}
 
 function readStored(key: string) {
   try {
@@ -149,7 +159,16 @@ export function usePlayerRail() {
     [setOpen, setView],
   );
 
-  return { id, open, view, toggleRef, setOpen, setView, show };
+  const toggle = useCallback(
+    (next: PlayerPanelView) => {
+      const state = togglePlayerRailState({ open, view }, next);
+      if (state.open) show(state.view);
+      else setOpen(false);
+    },
+    [open, setOpen, show, view],
+  );
+
+  return { id, open, view, toggleRef, setOpen, setView, show, toggle };
 }
 
 export type PlayerRailState = ReturnType<typeof usePlayerRail>;
