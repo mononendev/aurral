@@ -139,7 +139,7 @@ def test_long_tracks_wait_until_the_ones_before_them_are_done(run, monkeypatch):
 def test_a_run_stops_when_everything_fails(run):
     run.broken.update(range(1, 76))
     aurral = FakeAurral([job(i) for i in range(1, 76)])
-    with pytest.raises(RuntimeError, match="in a row"):
+    with pytest.raises(worker.EverythingFails):
         run(aurral)
     assert len(aurral.failures) == worker.MAX_FAILURES_IN_A_ROW
 
