@@ -10014,6 +10014,72 @@ button.playlist-detail__cover {
   }
 }
 
+.player-mix {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  mask-image: linear-gradient(
+    90deg,
+    #000 calc(var(--progress, 0) * 100%),
+    #0006 calc(var(--progress, 0) * 100%)
+  );
+  opacity: 0;
+  transition: opacity var(--aurral-duration-slower) var(--aurral-ease-out);
+}
+
+.player-mix.is-mixing {
+  opacity: 1;
+}
+
+.player-mix__roll {
+  display: block;
+  width: 200%;
+  height: 100%;
+  background: repeating-linear-gradient(
+    90deg,
+    var(--aurral-info),
+    var(--aurral-friend-2) 16.6%,
+    var(--aurral-friend-1) 33.3%,
+    var(--aurral-info) 50%
+  );
+}
+
+.player-mix__label {
+  color: var(--aurral-info);
+  font-weight: 600;
+}
+
+.player-mix__label--rail {
+  position: absolute;
+  left: 50%;
+  padding: 0.15rem 0.4rem;
+  border-radius: var(--aurral-radius-round);
+  background: var(--aurral-surface-popover);
+  font-size: var(--aurral-font-2xs);
+  line-height: 1.2;
+  transform: translateX(-50%);
+}
+
+@keyframes player-mix-roll {
+  from {
+    transform: translateX(-50%);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .player-mix.is-mixing .player-mix__roll {
+    animation: player-mix-roll 3s var(--aurral-ease-linear) infinite paused;
+  }
+
+  .player-mix.is-mixing.is-playing .player-mix__roll {
+    animation-play-state: running;
+  }
+
+  .player-mix__label {
+    animation: fade-in var(--aurral-duration-slower) var(--aurral-ease-out);
+  }
+}
+
 .global-player__progress-wrap {
   position: relative;
   display: grid;
@@ -11656,7 +11722,7 @@ button.playlist-detail__cover {
   background: var(--aurral-border);
 }
 
-.global-player__mini-progress span {
+.global-player__mini-progress-fill {
   display: block;
   height: 100%;
   background: var(--aurral-text);
@@ -11664,7 +11730,7 @@ button.playlist-detail__cover {
   transform-origin: left;
 }
 
-.global-player__mini-progress.is-playing span {
+.global-player__mini-progress.is-playing .global-player__mini-progress-fill {
   transition: transform var(--aurral-duration-slow) var(--aurral-ease-linear);
 }
 
@@ -12120,7 +12186,31 @@ button.playlist-detail__cover {
   gap: 0.25rem;
 }
 
+.now-playing__rail {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.now-playing__track {
+  position: absolute;
+  inset-inline: 0;
+  height: 4px;
+  overflow: hidden;
+  border-radius: var(--aurral-radius-round);
+  background: var(--aurral-border-strong);
+}
+
+.now-playing__fill {
+  position: absolute;
+  inset: 0;
+  background: var(--aurral-text);
+  transform: scaleX(var(--progress, 0));
+  transform-origin: left;
+}
+
 .now-playing__seek {
+  position: relative;
   width: 100%;
   height: 1.75rem;
   margin: 0;
@@ -12132,24 +12222,11 @@ button.playlist-detail__cover {
 
 .now-playing__seek::-webkit-slider-runnable-track {
   height: 4px;
-  border-radius: var(--aurral-radius-round);
-  background: linear-gradient(
-    90deg,
-    var(--aurral-text) var(--seek-percent),
-    var(--aurral-border-strong) var(--seek-percent)
-  );
 }
 
 .now-playing__seek::-moz-range-track {
   height: 4px;
-  border-radius: var(--aurral-radius-round);
-  background: var(--aurral-border-strong);
-}
-
-.now-playing__seek::-moz-range-progress {
-  height: 4px;
-  border-radius: var(--aurral-radius-round);
-  background: var(--aurral-text);
+  background: transparent;
 }
 
 .now-playing__seek::-webkit-slider-thumb {
@@ -12170,7 +12247,7 @@ button.playlist-detail__cover {
   background: var(--aurral-text);
 }
 
-.now-playing__seek:disabled {
+.now-playing__rail:has(:disabled) {
   opacity: 0.5;
 }
 
@@ -12479,7 +12556,7 @@ button.section-show-all {
   .app-mobile-menu,
   .app-toast,
   .reload-prompt,
-  .global-player__mini-progress span,
+  .global-player__mini-progress-fill,
   .global-player__progress-fill,
   .global-player__progress-thumb,
   .global-player__progress-thumb::after,

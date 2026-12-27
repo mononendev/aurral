@@ -1909,6 +1909,7 @@ export function AudioQueueProvider({ children }: { children: ReactNode }) {
       capturePlayback: engine.capturePlayback,
       getPosition: engine.getPosition,
       getBufferedEnd: engine.getBufferedEnd,
+      isMixing: engine.isMixing,
       subscribeSeek: engine.subscribeSeek,
       seek,
       setPlaybackRate: engine.setPlaybackRate,

@@ -60,6 +60,7 @@ export type AudioQueueActionsValue = Pick<
   | "capturePlayback"
   | "getPosition"
   | "getBufferedEnd"
+  | "isMixing"
   | "subscribeSeek"
   | "seek"
   | "setPlaybackRate"
@@ -109,6 +110,8 @@ export type AudioQueueValue = {
   capturePlayback?: () => MediaStream | null;
   getPosition: () => number;
   getBufferedEnd: () => number;
+  /** True while Blend plays the end of one track over the start of the next. */
+  isMixing: () => boolean;
   subscribeSeek: (listener: () => void) => () => void;
   seek: (position: number) => void;
   setPlaybackRate: (rate: number) => void;

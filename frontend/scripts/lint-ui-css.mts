@@ -182,6 +182,7 @@ const loopingAnimations = new Set([
   "aurral-dot-loader-helix",
   "aurral-dot-loader-pulse",
   "wrapped-spin",
+  "player-mix-roll",
 ]);
 const posterStylesheets = new Set(["frontend/src/pages/wrapped.css"]);
 const radiusProperty = /^border(?:-(?:top|bottom|start|end)-(?:left|right|start|end))?-radius$/;

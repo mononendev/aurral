@@ -867,6 +867,9 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
       if (!current.loaded) return current.startAt;
       return mix?.position() ?? smart.position ?? (node.currentTime || 0);
     },
+    isMixing() {
+      return mix?.mixing ?? false;
+    },
     getBufferedEnd() {
       if (!current) return 0;
       if (mix) return mix.duration;

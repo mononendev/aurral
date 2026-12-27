@@ -76,6 +76,8 @@ export function createBlendPlayback(
   let current: Deck | undefined;
   let incoming: Deck | undefined;
   let midpoint = Infinity;
+  /** The next overlap can be scheduled while the last one still sounds. */
+  let overlaps: { from: number; to: number }[] = [];
   let task = new AbortController();
   let planned: Transition | undefined;
   let following: Decoded | undefined;
@@ -120,6 +122,7 @@ export function createBlendPlayback(
     sources.clear();
     incoming = undefined;
     midpoint = Infinity;
+    overlaps = [];
   }
 
   async function windowStems(
@@ -221,6 +224,8 @@ export function createBlendPlayback(
       source: schedule(inn.buffer, at + length, recipe.incomingEndSec, inn.level, SPLICE_SEC),
     };
     midpoint = at + recipe.switchAtSec;
+    overlaps = overlaps.filter(({ to }) => to > context.currentTime);
+    overlaps.push({ from: at, to: at + length });
   }
 
   function takeSeek(fallback: number) {
@@ -286,6 +291,11 @@ export function createBlendPlayback(
     },
     get next() {
       return planned?.src;
+    },
+    /** True while two tracks sound together. */
+    get mixing() {
+      const now = context.currentTime;
+      return overlaps.some(({ from, to }) => now >= from && now < to);
     },
     setVolume(level: number) {
       master.gain.value = level;

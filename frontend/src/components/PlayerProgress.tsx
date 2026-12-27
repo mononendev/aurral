@@ -3,7 +3,6 @@ import {
   useRef,
   useState,
   type ChangeEvent,
-  type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
@@ -22,6 +21,8 @@ const SEEK_KEY_OFFSETS: Partial<Record<string, number>> = {
   PageUp: 30,
 };
 
+const IDLE_PROGRESS = { position: 0, buffered: 0, mixing: false };
+
 function usePlaybackProgress() {
   const {
     isActive,
@@ -30,14 +31,15 @@ function usePlaybackProgress() {
     currentTrack,
     getPosition,
     getBufferedEnd,
+    isMixing,
     subscribeSeek,
   } = useAudioQueue();
   const trackKey = currentTrack?.entryId ?? currentTrack?.id ?? null;
-  const [progress, setProgress] = useState({ position: 0, buffered: 0 });
+  const [progress, setProgress] = useState(IDLE_PROGRESS);
   const [prevActive, setPrevActive] = useState(isActive);
   if (prevActive !== isActive) {
     setPrevActive(isActive);
-    if (!isActive) setProgress({ position: 0, buffered: 0 });
+    if (!isActive) setProgress(IDLE_PROGRESS);
   }
 
   useEffect(() => {
@@ -45,10 +47,13 @@ function usePlaybackProgress() {
     const tick = () => {
       const position = getPosition();
       const buffered = getBufferedEnd();
+      const mixing = isMixing();
       setProgress((previous) =>
-        previous.position === position && previous.buffered === buffered
+        previous.position === position &&
+        previous.buffered === buffered &&
+        previous.mixing === mixing
           ? previous
-          : { position, buffered },
+          : { position, buffered, mixing },
       );
     };
     const frameId = window.requestAnimationFrame(tick);
@@ -65,7 +70,16 @@ function usePlaybackProgress() {
       unsubscribeSeek();
       window.clearInterval(interval);
     };
-  }, [getBufferedEnd, getPosition, isActive, isLoading, isPlaying, subscribeSeek, trackKey]);
+  }, [
+    getBufferedEnd,
+    getPosition,
+    isActive,
+    isLoading,
+    isMixing,
+    isPlaying,
+    subscribeSeek,
+    trackKey,
+  ]);
 
   const setPosition = (position: number) => setProgress((previous) => ({ ...previous, position }));
   return [progress, setPosition] as const;
@@ -90,11 +104,24 @@ function resolveSeekKeyTarget(key: string, displayPosition: number, duration: nu
   return offset == null ? null : displayPosition + offset;
 }
 
+/** The gradient that rolls along the playback line while Blend mixes two tracks. */
+function MixGlow({ mixing, isPlaying }: { mixing: boolean; isPlaying: boolean }) {
+  return (
+    <span
+      className={`player-mix${mixing ? " is-mixing" : ""}${isPlaying ? " is-playing" : ""}`}
+      aria-hidden="true"
+    >
+      <span className="player-mix__roll" />
+    </span>
+  );
+}
+
 function PlayerSeekBar({
   displayPosition,
   duration,
   progress,
   buffered,
+  mixing,
   isPlaying,
   scrubbing,
   hoverRatio,
@@ -104,6 +131,7 @@ function PlayerSeekBar({
   duration: number;
   progress: number;
   buffered: number;
+  mixing: boolean;
   isPlaying: boolean;
   scrubbing: boolean;
   hoverRatio: number | null;
@@ -130,7 +158,9 @@ function PlayerSeekBar({
         <span className="global-player__progress-track">
           <span className="global-player__progress-buffered" />
           <span className="global-player__progress-fill" />
+          <MixGlow mixing={mixing} isPlaying={isPlaying} />
         </span>
+        {mixing ? <span className="player-mix__label player-mix__label--rail">Mixing</span> : null}
         <span className="global-player__progress-thumb" />
         {previewRatio != null && duration > 0 ? (
           <span
@@ -155,7 +185,7 @@ interface PlayerSeekProps {
 
 export function PlayerSeek({ variant }: PlayerSeekProps) {
   const { duration, seek, isPlaying, currentTrack } = useAudioQueue();
-  const [{ position, buffered }, setPosition] = usePlaybackProgress();
+  const [{ position, buffered, mixing }, setPosition] = usePlaybackProgress();
   const trackKey: TrackKey = currentTrack?.entryId ?? currentTrack?.id ?? null;
   const trackKeyRef = useRef(trackKey);
   const [scrub, setScrub] = useState<{ trackKey: TrackKey; position: number } | null>(null);
@@ -226,7 +256,7 @@ export function PlayerSeek({ variant }: PlayerSeekProps) {
     seekTo(target);
   };
 
-  const input = (className: string, style?: CSSProperties) => (
+  const input = (className: string) => (
     <input
       type="range"
       min={0}
@@ -243,16 +273,22 @@ export function PlayerSeek({ variant }: PlayerSeekProps) {
       aria-valuetext={`${formatPlaybackTime(displayPosition)} of ${formatPlaybackTime(duration)}`}
       disabled={!duration}
       className={className}
-      style={style}
     />
   );
 
   if (variant === "sheet") {
     return (
-      <div className="now-playing__progress">
-        {input("now-playing__seek", { "--seek-percent": `${progress * 100}%` })}
+      <div className="now-playing__progress" style={{ "--progress": progress }}>
+        <div className="now-playing__rail">
+          <span className="now-playing__track" aria-hidden="true">
+            <span className="now-playing__fill" />
+            <MixGlow mixing={mixing} isPlaying={isPlaying} />
+          </span>
+          {input("now-playing__seek")}
+        </div>
         <div className="now-playing__times">
           <span>{formatPlaybackTime(displayPosition)}</span>
+          {mixing ? <span className="player-mix__label">Mixing</span> : null}
           <span>{formatPlaybackTime(duration)}</span>
         </div>
       </div>
@@ -265,6 +301,7 @@ export function PlayerSeek({ variant }: PlayerSeekProps) {
       duration={duration}
       progress={progress}
       buffered={buffered}
+      mixing={mixing}
       isPlaying={isPlaying}
       scrubbing={scrubPosition != null}
       hoverRatio={hoverRatio}
@@ -275,14 +312,15 @@ export function PlayerSeek({ variant }: PlayerSeekProps) {
 
 export function PlayerMiniProgress() {
   const { duration, isPlaying } = useAudioQueue();
-  const [{ position }] = usePlaybackProgress();
+  const [{ position, mixing }] = usePlaybackProgress();
   return (
     <span
       className={`global-player__mini-progress${isPlaying ? " is-playing" : ""}`}
       aria-hidden="true"
       style={{ "--progress": fraction(position, duration) }}
     >
-      <span />
+      <span className="global-player__mini-progress-fill" />
+      <MixGlow mixing={mixing} isPlaying={isPlaying} />
     </span>
   );
 }

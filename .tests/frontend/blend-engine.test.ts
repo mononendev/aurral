@@ -2,6 +2,10 @@ import assert from "node:assert/strict";
 import { afterEach, beforeEach, test, vi } from "vite-plus/test";
 import { createAudioEngine } from "../../frontend/src/utils/audioEngine.ts";
 
+vi.mock("../../frontend/src/utils/blendRender.ts", () => ({
+  renderTransition: async () => ({ duration: 6 }),
+}));
+
 const ORIGIN = "https://aurral.test";
 const track = (id: number) => `${ORIGIN}/api/library/stream/${id}/${id}`;
 const transition = (id: number) => ({
@@ -98,8 +102,8 @@ class TapContext {
     this.setState("closed");
   }
   createGain() {
-    const node = { gain: { value: 1 }, connect: (next: unknown) => next, disconnect() {} };
-    return node;
+    const gain = { value: 1, setValueAtTime() {}, linearRampToValueAtTime() {} };
+    return { gain, connect: (next: unknown) => next, disconnect() {} };
   }
   createBufferSource() {
     return { connect: (next: unknown) => next, start() {}, stop() {}, disconnect() {} };
@@ -228,6 +232,42 @@ test("an interrupted mix carries on as a stream at the same position", async () 
   await vi.advanceTimersByTimeAsync(0);
   assert.equal(node.src, "");
   assert.equal(engine.getSnapshot().isPlaying, true);
+});
+
+test("reports the overlap of two tracks across the handoff and drops it on a seek", async () => {
+  const { engine, tap } = setup();
+  const listen = async (from: number, to: number) => {
+    const mixing: number[] = [];
+    for (let second = from; second <= to; second += 1) {
+      context.currentTime = second;
+      await vi.advanceTimersByTimeAsync(100);
+      if (engine.isMixing()) mixing.push(second);
+    }
+    return mixing;
+  };
+  let handoffs = 0;
+  const onEnd = () => {
+    handoffs += 1;
+    engine.load({ src: track(2), transition: transition(2), onEnd: () => {} });
+  };
+  await tap(() => engine.load({ src: track(1), transition: transition(1), onEnd }));
+  const context = TapContext.created[0]!;
+  await vi.dynamicImportSettled();
+  await vi.advanceTimersByTimeAsync(0);
+
+  const mixing = await listen(100, 200);
+  assert.equal(handoffs, 1);
+  assert.ok(mixing.length > 1);
+  assert.equal(mixing.at(-1)! - mixing[0]!, mixing.length - 1);
+  assert.equal(engine.isMixing(), false);
+
+  await vi.advanceTimersByTimeAsync(0);
+  for (let second = 201; !engine.isMixing() && second < 400; second += 1) {
+    context.currentTime = second;
+  }
+  assert.equal(engine.isMixing(), true);
+  engine.seek(10);
+  assert.equal(engine.isMixing(), false);
 });
 
 test("pausing and playing a mix keeps the mix", async () => {
