@@ -16,8 +16,6 @@ const analysis = () => ({
   key: { camelot: "8B", confidence: 0.5 },
   phrases: [0],
   curves: { hopSec: 0.5, energy: [0.1], vocals: [0], drums: [0.2] },
-  mixIn: [{ timeSec: 0, beat: 0, score: 1 }],
-  mixOut: [{ timeSec: 1.5, beat: 3, score: 0.5 }],
 });
 
 test("a well-formed analysis parses", () => {

@@ -160,7 +160,6 @@ function PlayerSeekBar({
           <span className="global-player__progress-fill" />
           <MixGlow mixing={mixing} isPlaying={isPlaying} />
         </span>
-        {mixing ? <span className="player-mix__label player-mix__label--rail">Mixing</span> : null}
         <span className="global-player__progress-thumb" />
         {previewRatio != null && duration > 0 ? (
           <span
@@ -174,6 +173,7 @@ function PlayerSeekBar({
       {input}
       <span className="global-player__progress-time global-player__progress-time--duration">
         {formatPlaybackTime(duration)}
+        {mixing ? <span className="player-mix__label">Mixing</span> : null}
       </span>
     </div>
   );

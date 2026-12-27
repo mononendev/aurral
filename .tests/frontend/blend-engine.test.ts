@@ -32,8 +32,6 @@ const mixInfo = (url: string) => {
     key: null,
     phrases: [],
     curves: null,
-    mixIn: [],
-    mixOut: [],
   };
   return { status: "ready", mediaFileId, analysis, stems: null };
 };
