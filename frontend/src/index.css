@@ -10059,6 +10059,16 @@ button.playlist-detail__cover {
   margin-left: 0.6rem;
 }
 
+/* Here the line fills the whole width, so the only room is above the end time. */
+@media (max-width: 1023px) {
+  .global-player__progress-time .player-mix__label {
+    right: 0;
+    bottom: 100%;
+    left: auto;
+    margin: 0 0 0.6rem;
+  }
+}
+
 @keyframes player-mix-roll {
   from {
     transform: translateX(-50%);
