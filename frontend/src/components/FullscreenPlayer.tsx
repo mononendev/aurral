@@ -300,7 +300,6 @@ function StageControls({ compact = false }: { compact?: boolean }) {
         <SkipForward aria-hidden="true" />
       </button>
       {compact ? null : <StageRepeatButton repeatMode={repeatMode} onToggle={toggleRepeat} />}
-      {compact ? null : <PlayerBlendButton />}
     </div>
   );
 }
@@ -475,6 +474,7 @@ export default function FullscreenPlayer({
         </>
       )}
       <div className="fullscreen-player__corner fullscreen-player__chrome">
+        <PlayerBlendButton className="btn btn-ghost btn-icon" />
         <PlayerDevicesButton className="btn btn-ghost btn-icon" />
         <LibraryItemMenu
           label="Full screen player"

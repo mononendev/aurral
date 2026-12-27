@@ -9991,7 +9991,7 @@ button.playlist-detail__cover {
 
 .global-player__shuffle.is-active svg,
 .global-player__repeat.is-active svg,
-.global-player__blend.is-active svg,
+.player-blend.is-active svg,
 .now-playing__control--toggle.is-active svg {
   color: var(--aurral-info);
   stroke-width: 2;

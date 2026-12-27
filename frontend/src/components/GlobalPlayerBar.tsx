@@ -698,7 +698,6 @@ export function NowPlayingSheetControls({
       >
         <RepeatIcon mode={repeatMode} />
       </button>
-      <PlayerBlendButton />
     </div>
   );
 }
@@ -747,6 +746,7 @@ function NowPlayingSheetActions({
           <Radio aria-hidden="true" />
         </TooltipButton>
       ) : null}
+      <PlayerBlendButton className="now-playing__icon-button" />
       <PlayerDevicesButton className="now-playing__icon-button" />
       <TooltipButton label="Up next" className="now-playing__icon-button" onClick={onScrollQueue}>
         <List aria-hidden="true" />
@@ -1221,7 +1221,6 @@ function DesktopPlayerControls({
       >
         <RepeatIcon mode={repeatMode} className="artist-icon-sm" />
       </TooltipButton>
-      <PlayerBlendButton desktop />
       <span className="global-player__save-slot">
         <DesktopPlayerSaveOrFavorite
           isPreview={isPreview}
@@ -1293,6 +1292,7 @@ function DesktopPlayerBar({
       </div>
 
       <div className="global-player__side">
+        <PlayerBlendButton className="btn btn-ghost btn-icon btn-xs" />
         <PlayerDevicesButton className="btn btn-ghost btn-icon btn-xs" showControllingLabel />
         <LibraryItemMenu
           label={currentTrack.title || "Track"}

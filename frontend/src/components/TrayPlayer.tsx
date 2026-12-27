@@ -24,6 +24,7 @@ import { DesktopUpdateButton } from "./DesktopUpdateButton";
 import { FavoriteButton } from "./FavoriteButton";
 import { NowPlayingSheetControls, PlayerArtwork, PlayerVolumeControl } from "./GlobalPlayerBar";
 import { Bell, ExternalLink, ListMusic, Music, Play, Search, X } from "./icons";
+import PlayerBlendButton from "./PlayerBlendButton";
 import { PlayerSeek } from "./PlayerProgress";
 import { songQueueTrack } from "./SearchSongList";
 import StatePanel from "./StatePanel";
@@ -117,6 +118,7 @@ function Player() {
       />
       <div className="now-playing__volume">
         <PlayerVolumeControl />
+        <PlayerBlendButton className="btn btn-ghost btn-icon" />
         <TooltipButton
           className="btn btn-ghost btn-icon"
           label="Up next"
