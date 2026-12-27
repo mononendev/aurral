@@ -10024,11 +10024,15 @@ button.playlist-detail__cover {
     #0006 calc(var(--progress, 0) * 100%)
   );
   opacity: 0;
-  transition: opacity var(--aurral-duration-slower) var(--aurral-ease-out);
+  visibility: hidden;
+  transition:
+    opacity var(--aurral-duration-slower) var(--aurral-ease-out),
+    visibility var(--aurral-duration-slower);
 }
 
 .player-mix.is-mixing {
   opacity: 1;
+  visibility: visible;
 }
 
 .player-mix__roll {
@@ -10049,15 +10053,10 @@ button.playlist-detail__cover {
   font-weight: 600;
 }
 
-.player-mix__label--rail {
+.global-player__progress-time .player-mix__label {
   position: absolute;
-  left: 50%;
-  padding: 0.15rem 0.4rem;
-  border-radius: var(--aurral-radius-round);
-  background: var(--aurral-surface-popover);
-  font-size: var(--aurral-font-2xs);
-  line-height: 1.2;
-  transform: translateX(-50%);
+  left: 100%;
+  margin-left: 0.6rem;
 }
 
 @keyframes player-mix-roll {
@@ -10104,6 +10103,7 @@ button.playlist-detail__cover {
 }
 
 .global-player__progress-time--duration {
+  position: relative;
   grid-column: 3;
 }
 
