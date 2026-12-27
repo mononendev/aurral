@@ -10318,6 +10318,12 @@ button.playlist-detail__cover {
   width: 6rem;
 }
 
+@media (min-width: 1024px) and (max-width: 1100px) {
+  .global-player__volume {
+    width: 4rem;
+  }
+}
+
 .app-content {
   --player-queue-width: 22rem;
 }
