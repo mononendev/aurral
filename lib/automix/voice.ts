@@ -55,8 +55,7 @@ export function createVoice(curves: MixCurves | null): Voice {
   const voice: Voice = {
     seconds,
     sings: (from, to) => seconds(from, to) >= hop,
-    singsThrough: (at) =>
-      seconds(at - BREATH_SEC, at) > hop / 2 && seconds(at, at + BREATH_SEC) > hop / 2,
+    singsThrough: (at) => seconds(at - BREATH_SEC, at) > 0 && seconds(at, at + BREATH_SEC) > 0,
     secondsTogether(from, to, other, otherFrom, rate) {
       let together = 0;
       for (let at = from; at < to; at += hop) {

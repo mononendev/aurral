@@ -229,7 +229,7 @@ function bestPlan(
   for (const n of lengths) {
     const ends = ins.filter((i) => i + n + MIX_IN_TAIL_BEATS < b.analysis.beats.length);
     for (const o of outs) {
-      if (o + n < a.analysis.beats.length) for (const i of ends) consider(o, i, n);
+      if (beatAt(a.analysis, o + n) <= a.durationSec) for (const i of ends) consider(o, i, n);
     }
   }
   return best;
@@ -252,10 +252,10 @@ function addStemAutomation(
   const D = recipe.durationSec;
   const { automation } = recipe;
   const at = handoverShare * D;
+  const half = at > 0 ? HANDOVER_HALF_SEC : ENTRY_SEC;
   const swap = (from: number, to: number): Points => [
     [0, from],
-    [Math.max(0, at - HANDOVER_HALF_SEC), from],
-    [at + HANDOVER_HALF_SEC, to],
+    ...equalPowerRamp(Math.max(0, at - half), at + half, from, to),
     [D, to],
   ];
   if (a.voice.sings(recipe.outgoingStartSec + at, recipe.outgoingEndSec)) {
@@ -265,7 +265,7 @@ function addStemAutomation(
     automation["incoming.vocals"] = swap(0, 1);
   }
   if (clash) {
-    // The bass line has to change together with the rest of the harmony.
+    // The bass line is in both, and the two equal-power ramps multiply to a sum of 1.
     automation["outgoing.rest"] = swap(1, 0);
     automation["outgoing.low"] = swap(1, 0);
     if (at > 0) automation["incoming.rest"] = swap(0, 1);

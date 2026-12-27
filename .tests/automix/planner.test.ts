@@ -124,13 +124,15 @@ test("key clash with stems keeps a long overlap in which only one harmony sounds
   });
   assert.equal(recipe.usesStems, true);
   assert.equal(recipe.durationSec, 64 * 0.5);
-  for (let t = 0; t <= 32; t += 0.125) {
+  const handoverSec = 0.25 * recipe.durationSec;
+  for (let t = 0; t <= 32; t += 1 / 64) {
     const out = valueAt(recipe.automation["outgoing.rest"], t);
     const inn = valueAt(recipe.automation["incoming.rest"], t);
-    assert.ok(Math.abs(out + inn - 1) < 1e-9, `t=${t}`);
+    assert.ok(out < 0.01 || inn < 0.01 || Math.abs(t - handoverSec) <= 0.25, `harmony at ${t}`);
     const bass =
-      valueAt(recipe.automation["outgoing.low"], t) + valueAt(recipe.automation["incoming.low"], t);
-    assert.ok(Math.abs(bass - 1) < 1e-9, `bass at ${t}`);
+      out * valueAt(recipe.automation["outgoing.low"], t) +
+      inn * valueAt(recipe.automation["incoming.low"], t);
+    assert.ok(Math.abs(bass - 1) < 0.01, `bass at ${t}`);
   }
 });
 
