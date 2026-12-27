@@ -8,8 +8,6 @@ export const MIX_ANALYZER_VERSION_PATTERN = /^\d+\.\d+\.\d+-(aac|flac)$/;
  */
 export const MAX_BLEND_DURATION_MS = 10 * 60_000;
 
-export type MixCandidate = { timeSec: number; beat: number | null; score: number };
-
 export type MixCurves = { hopSec: number; energy: number[]; vocals: number[]; drums: number[] };
 
 export type MixAnalysis = {
@@ -26,8 +24,6 @@ export type MixAnalysis = {
   key: { camelot: string; confidence: number } | null;
   phrases: number[];
   curves: MixCurves | null;
-  mixIn: MixCandidate[];
-  mixOut: MixCandidate[];
 };
 
 const CAMELOT_PATTERN = /^(?:[1-9]|1[0-2])[AB]$/;
@@ -73,23 +69,6 @@ function parseCurves(value: unknown): MixCurves | null | undefined {
   return { hopSec, energy, vocals, drums };
 }
 
-function parseCandidates(value: unknown, beatCount: number): MixCandidate[] | null {
-  if (!Array.isArray(value)) return null;
-  const candidates: MixCandidate[] = [];
-  for (const item of value) {
-    if (!isFields(item)) return null;
-    const { timeSec, beat, score } = item;
-    if (!isNumber(timeSec) || !isNumber(score)) return null;
-    if (
-      beat !== null &&
-      !(Number.isInteger(beat) && isNumber(beat) && beat >= 0 && beat < beatCount)
-    )
-      return null;
-    candidates.push({ timeSec, beat, score });
-  }
-  return candidates;
-}
-
 type MixHeader = Pick<
   MixAnalysis,
   "analyzerVersion" | "sampleRate" | "frames" | "durationSec" | "bpm" | "gridConfidence"
@@ -124,8 +103,6 @@ export function parseMixAnalysis(value: unknown): MixAnalysis | null {
   const source = parseSource(value.source);
   const key = parseKey(value.key);
   const curves = parseCurves(value.curves);
-  const mixIn = parseCandidates(value.mixIn, grid.beats.length);
-  const mixOut = parseCandidates(value.mixOut, grid.beats.length);
-  if (!source || key === undefined || curves === undefined || !mixIn || !mixOut) return null;
-  return { version: 1, ...header, source, ...grid, key, curves, mixIn, mixOut };
+  if (!source || key === undefined || curves === undefined) return null;
+  return { version: 1, ...header, source, ...grid, key, curves };
 }
