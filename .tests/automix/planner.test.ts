@@ -57,7 +57,7 @@ test("120 vs 124 BPM blends with stretch ramping back to rate 1", () => {
     nowSec: 0,
   });
   assert.equal(recipe.kind, "blend");
-  assert.equal(recipe.outgoingStartSec, 128);
+  assert.equal(recipe.outgoingStartSec, 160);
   assert.equal(recipe.durationSec, 32);
   assert.ok(Math.abs((recipe.rateSteps[0]?.[1] ?? 0) - 120 / 124) < 0.001);
   assert.equal(recipe.rateSteps.length, 17);
@@ -128,6 +128,9 @@ test("key clash with stems keeps a long overlap in which only one harmony sounds
     const out = valueAt(recipe.automation["outgoing.rest"], t);
     const inn = valueAt(recipe.automation["incoming.rest"], t);
     assert.ok(Math.abs(out + inn - 1) < 1e-9, `t=${t}`);
+    const bass =
+      valueAt(recipe.automation["outgoing.low"], t) + valueAt(recipe.automation["incoming.low"], t);
+    assert.ok(Math.abs(bass - 1) < 1e-9, `bass at ${t}`);
   }
 });
 
@@ -147,8 +150,8 @@ function heard(recipe: TransitionRecipe) {
   const level = (deck: "outgoing" | "incoming", t: number) =>
     valueAt(recipe.automation[`${deck}.gain`], t) * valueAt(recipe.automation[`${deck}.vocals`], t);
   const times = Array.from({ length: recipe.durationSec * 8 }, (_, k) => k / 8);
-  const lastOut = times.findLast((t) => level("outgoing", t) > 0.3) ?? 0;
-  const firstIn = times.find((t) => level("incoming", t) > 0.3) ?? recipe.durationSec;
+  const lastOut = times.findLast((t) => level("outgoing", t) > 0.99) ?? 0;
+  const firstIn = times.find((t) => level("incoming", t) > 0.99) ?? recipe.durationSec;
   return {
     outUntil: recipe.outgoingStartSec + lastOut,
     inFrom: incomingSourceTime(recipe, firstIn),
@@ -180,6 +183,23 @@ test("no line is cut, skipped, or sung over", () => {
   }
 });
 
+test("a breath is not the end of a line, and a quiet singer counts as one", () => {
+  const verse = singing([10, 199]);
+  verse.vocals = verse.vocals.map((level, hop) => (hop % 7 === 0 ? 0 : level));
+  const quiet = singing([10, 199]);
+  quiet.vocals = quiet.vocals.map((level, hop) => (hop < 40 ? 0.6 : level * 0.6));
+  for (const curves of [verse, quiet]) {
+    for (const hasStems of [true, false]) {
+      const recipe = planTransition({
+        outgoing: track(analysis(120, { curves }), hasStems),
+        incoming: track(analysis(120, { curves: singing([0, 199]) }), hasStems),
+        nowSec: 0,
+      });
+      assert.equal(recipe.kind, "gapless");
+    }
+  }
+});
+
 test("a song that sings from its first bar starts at full gain over the outro", () => {
   const recipe = planTransition({
     outgoing: track(analysis(120, { curves: singing([10, 170]) })),
@@ -188,7 +208,7 @@ test("a song that sings from its first bar starts at full gain over the outro", 
   });
   assert.equal(recipe.kind, "blend");
   assert.equal(recipe.incomingStartSec, 0);
-  assert.equal(valueAt(recipe.automation["incoming.gain"], 0), 1);
+  assert.equal(valueAt(recipe.automation["incoming.gain"], 0.01), 1);
   assert.ok(recipe.outgoingStartSec >= 170);
 });
 
