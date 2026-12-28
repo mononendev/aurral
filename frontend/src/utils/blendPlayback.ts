@@ -64,6 +64,10 @@ type Deck = Decoded & {
   source: AudioBufferSourceNode;
 };
 
+/** WebKit never ends a source that starts at the end of its buffer, so the queue would stop there. */
+const playableOffset = (buffer: AudioBuffer, offset: number) =>
+  Math.min(offset, Math.max(0, buffer.duration - 0.01));
+
 const startSignal = (signal: AbortSignal) =>
   AbortSignal.any([signal, AbortSignal.timeout(START_INFO_WAIT_MS)]);
 
@@ -342,7 +346,7 @@ export function createBlendPlayback(
         };
         const [track] = await Promise.all([decoded(), startContext(context)]);
         signal.throwIfAborted();
-        const start = takeSeek(offset);
+        const start = playableOffset(track.buffer, takeSeek(offset));
         const at = context.currentTime;
         current = {
           ...track,
@@ -381,8 +385,9 @@ export function createBlendPlayback(
       }
       stop();
       const at = context.currentTime;
-      current.origin = at - offset;
-      current.source = schedule(current.buffer, at, offset, current.level);
+      const start = playableOffset(current.buffer, offset);
+      current.origin = at - start;
+      current.source = schedule(current.buffer, at, start, current.level);
       void prepareOverlap(task.signal).catch(() => {});
     },
     close() {

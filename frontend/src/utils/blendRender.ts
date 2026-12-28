@@ -2,9 +2,9 @@ import SignalsmithStretch from "signalsmith-stretch";
 import stretchWorkletUrl from "signalsmith-stretch?url";
 import {
   incomingSourceTime,
+  inSourceTime,
   sourceTime,
   valueAt,
-  wallTime,
   wallTimeForSource,
   type AutomationParam,
   type RateSteps,
@@ -372,14 +372,18 @@ async function renderRun(
   run: DeckRun,
   sampleRate: number,
   frames: number,
+  signal: AbortSignal,
 ): Promise<Channels> {
   const { deck, startSec, rateSteps, loop } = run;
   const stretched = isStretched(run);
   const fromSec = startSec - (stretched ? (rateSteps[0]?.[1] ?? 1) * PRE : 0);
   const startFrame = Math.round(fromSec * sampleRate);
   const layerFrames = Math.ceil((run.endSec + TAIL - fromSec) * sampleRate);
-  const at = (layer: "rest" | "vocals" | "drums") => (sourceSec: number) =>
-    valueAt(recipe.automation[`${deck}.${layer}`], wallTime(startSec, rateSteps, sourceSec));
+  const gainOf = (layer: "rest" | "vocals" | "drums") => {
+    const points = recipe.automation[`${deck}.${layer}`];
+    const curve = points && inSourceTime(points, startSec, rateSteps);
+    return (sourceSec: number) => valueAt(curve, sourceSec);
+  };
   let channels = stemChannels(audio, sampleRate);
   if (loop) {
     const frameLoop: LoopFrames = {
@@ -390,12 +394,14 @@ async function renderRun(
     };
     const join = Math.round(LOOP_JOIN_SEC * sampleRate);
     channels = loopDeck(channels, startFrame, layerFrames, frameLoop, join);
+    await breathe(signal);
   }
   const layers = mixLayers(channels, sampleRate, startFrame, layerFrames, {
-    rest: at("rest"),
-    vocals: at("vocals"),
-    drums: at("drums"),
+    rest: gainOf("rest"),
+    vocals: gainOf("vocals"),
+    drums: gainOf("drums"),
   });
+  await breathe(signal);
   if (!stretched) return layers;
   const out = await stretchLayers(layers, sampleRate, fromSec, startSec, rateSteps, frames);
   for (const [k, [wall, rate]] of rateSteps.entries()) {
@@ -459,7 +465,7 @@ export async function renderTransition(
   if (!runFits(a, outgoingRun(recipe)) || !runFits(b, incomingRun(recipe))) return null;
 
   const out: Channels = [new Float32Array(frames), new Float32Array(frames)];
-  const outgoing = await renderRun(a, recipe, outgoingRun(recipe), rate, frames);
+  const outgoing = await renderRun(a, recipe, outgoingRun(recipe), rate, frames, signal);
   await breathe(signal);
   addBands(
     out,
@@ -470,7 +476,7 @@ export async function renderTransition(
     gainA,
   );
   await breathe(signal);
-  const incoming = await renderRun(b, recipe, incomingRun(recipe), rate, frames);
+  const incoming = await renderRun(b, recipe, incomingRun(recipe), rate, frames, signal);
   await breathe(signal);
   addBands(
     out,

@@ -6,6 +6,7 @@ import {
   difference,
   equalPowerRamp,
   incomingSourceTime,
+  inSourceTime,
   sourceTime,
   valueAt,
   wallTimeForSource,
@@ -381,6 +382,21 @@ test("wallTimeForSource inverts incomingSourceTime", () => {
       Math.abs(wallTimeForSource(recipe, incomingSourceTime(recipe, t)) - t) < 1e-9,
       `t=${t}`,
     );
+  }
+});
+
+test("a curve in source time has the same values as in wall time", () => {
+  const recipe = planTransition({
+    outgoing: track(analysis(120), true),
+    incoming: track(analysis(140), true),
+    nowSec: 0,
+  });
+  const points = recipe.automation["incoming.low"];
+  assert.ok(points);
+  const curve = inSourceTime(points, recipe.incomingStartSec, recipe.rateSteps);
+  for (let t = 0; t <= recipe.durationSec; t += 1 / 64) {
+    const there = valueAt(curve, incomingSourceTime(recipe, t));
+    assert.ok(Math.abs(there - valueAt(points, t)) < 1e-9, `t=${t}`);
   }
 });
 

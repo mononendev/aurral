@@ -103,6 +103,19 @@ export function wallTime(startSec: number, steps: RateSteps, sourceSec: number):
   return 0;
 }
 
+/**
+ * The same curve against a track's own time, for a track that is at `startSec` when the overlap starts. A
+ * point is added where the rate changes, because the curve bends there.
+ */
+export function inSourceTime(points: Points, startSec: number, steps: RateSteps): Points {
+  const times = [...new Set([...points, ...steps].map(([wall]) => wall))].sort((x, y) => x - y);
+  return times.map((wall) => [
+    // Before the overlap the first rate holds.
+    wall < 0 ? startSec + wall * (steps[0]?.[1] ?? 1) : sourceTime(startSec, steps, wall),
+    valueAt(points, wall),
+  ]);
+}
+
 export const incomingSourceTime = (recipe: TransitionRecipe, wall: number) =>
   sourceTime(recipe.incomingStartSec, recipe.rateSteps, wall);
 
