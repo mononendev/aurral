@@ -74,6 +74,8 @@ class TapContext {
   static broken = false;
   state = "suspended";
   currentTime = 0;
+  /** Offsets at which sources were started. */
+  started: number[] = [];
   sampleRate = 48000;
   destination = {};
   onstatechange: (() => void) | null = null;
@@ -104,7 +106,12 @@ class TapContext {
     return { gain, connect: (next: unknown) => next, disconnect() {} };
   }
   createBufferSource() {
-    return { connect: (next: unknown) => next, start() {}, stop() {}, disconnect() {} };
+    return {
+      connect: (next: unknown) => next,
+      start: (_at: number, offset: number) => this.started.push(offset),
+      stop() {},
+      disconnect() {},
+    };
   }
   async decodeAudioData() {
     return { duration: 180, sampleRate: 48000 };
@@ -266,6 +273,15 @@ test("reports the overlap of two tracks across the handoff and drops it on a see
   assert.equal(engine.isMixing(), true);
   engine.seek(10);
   assert.equal(engine.isMixing(), false);
+});
+
+test("a seek to the very end still leaves something to end", async () => {
+  // Safari never reports the end of a source that starts at the end of its buffer.
+  const { engine, tap } = setup();
+  await tap(() => engine.load({ src: track(1), transition: transition(1) }));
+  engine.seek(180);
+  const offset = TapContext.created[0]?.started.at(-1) ?? 0;
+  assert.ok(offset > 179 && offset < 180, `started at ${offset}`);
 });
 
 test("pausing and playing a mix keeps the mix", async () => {
