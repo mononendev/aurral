@@ -1,10 +1,13 @@
 import { planTransition, type TrackMix } from "../../../lib/automix/planner.ts";
-import type { TransitionRecipe } from "../../../lib/automix/automation.ts";
+import { MAX_WORDS_SEC, type TransitionRecipe } from "../../../lib/automix/automation.ts";
 import {
   canBlend,
   decodeStemWindow,
   fetchMixInfo,
+  incomingRun,
   losslessSrc,
+  outgoingRun,
+  playedWindow,
   SPLICE_SEC,
   stemsAllowed,
   type MixInfo,
@@ -40,6 +43,9 @@ async function startContext(context: AudioContext) {
 
 /** Leveling gain that may arrive after decoding; `node` is whichever gain node plays the deck. */
 type Leveler = { gain: number; node?: GainNode; ready: Promise<void> };
+
+/** The renderer reads a little of a stem around the played window: a warm-up, and words next to a loop. */
+const STEM_MARGIN_SEC = MAX_WORDS_SEC + 2;
 
 /** A render waits this long for loudness before it uses unity gain. */
 const LEVEL_WAIT_MS = 1500;
@@ -88,7 +94,11 @@ export function createBlendPlayback(
   let epoch = 0;
   /** A pause can arrive while the context is still starting. */
   const isWanted = () => wantsPlay;
-  const position = () => (current ? Math.max(0, context.currentTime - current.origin) : 0);
+  /** Stays at the end of a track that keeps sounding there, because a mix repeats its last bars. */
+  const position = () =>
+    current
+      ? Math.min(current.buffer.duration, Math.max(0, context.currentTime - current.origin))
+      : 0;
 
   function schedule(buffer: AudioBuffer, at: number, offset: number, level?: Leveler, fadeIn = 0) {
     const source = context.createBufferSource();
@@ -128,12 +138,13 @@ export function createBlendPlayback(
   async function windowStems(
     deck: Decoded,
     info: MixInfo,
-    fromSec: number,
-    toSec: number,
+    [playedFrom, playedTo]: [number, number],
     signal: AbortSignal,
   ): Promise<DeckAudio> {
     const { stems } = info;
     if (!stems) throw new Error("Track has no stems");
+    const fromSec = playedFrom - STEM_MARGIN_SEC;
+    const toSec = playedTo + STEM_MARGIN_SEC;
     // One at a time: a decoded stem is as large as the track, and phones kill a page that holds many.
     const vocals = await decodeStemWindow(context, stems.vocalsUrl, fromSec, toSec, signal);
     const drums = await decodeStemWindow(context, stems.drumsUrl, fromSec, toSec, signal);
@@ -157,9 +168,8 @@ export function createBlendPlayback(
     let a: DeckAudio = { buffer: out.buffer };
     let b: DeckAudio = { buffer: inn.buffer };
     if (recipe.usesStems && outInfo && innInfo) {
-      const { outgoingStartSec, outgoingEndSec, incomingStartSec, incomingEndSec } = recipe;
-      a = await windowStems(out, outInfo, outgoingStartSec - 1, outgoingEndSec + 1, signal);
-      b = await windowStems(inn, innInfo, incomingStartSec - 2, incomingEndSec + 1, signal);
+      a = await windowStems(out, outInfo, playedWindow(outgoingRun(recipe)), signal);
+      b = await windowStems(inn, innInfo, playedWindow(incomingRun(recipe)), signal);
     }
     await Promise.all(
       [out, inn].map((deck) =>

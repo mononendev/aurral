@@ -2,17 +2,24 @@ import SignalsmithStretch from "signalsmith-stretch";
 import stretchWorkletUrl from "signalsmith-stretch?url";
 import {
   incomingSourceTime,
+  sourceTime,
   valueAt,
+  wallTime,
   wallTimeForSource,
   type AutomationParam,
+  type RateSteps,
   type TransitionRecipe,
 } from "../../../lib/automix/automation.ts";
 import { buildAuthenticatedApiUrl } from "./api/core.ts";
 import {
   decodeStemWindow,
   fetchMixInfo,
+  incomingRun,
   losslessSrc,
+  outgoingRun,
+  playedWindow,
   SPLICE_SEC,
+  type DeckRun,
   type MixTrackRef,
 } from "./blendAssets.ts";
 
@@ -28,6 +35,10 @@ type Channels = Float32Array<ArrayBuffer>[];
 
 type DeckChannels = {
   orig: Channels;
+  /** Source frame at which `orig` starts. */
+  origFromFrame?: number;
+  /** The voice as it is sung, when `vocals` is a repeat that only takes the voice out of `orig`. */
+  voice?: { channels: Channels; fromFrame: number };
   vocals?: Channels;
   drums?: Channels;
   stemsFromFrame: number;
@@ -90,6 +101,7 @@ function addLayer(
 /**
  * Mixes the original and stem layers of one deck in source time:
  * orig*rest + vocals*(vocals − rest) + drums*(drums − rest). Frames outside a buffer are silent.
+ * In a loop the backing repeats and the voice does not, so the two uses of the vocal stem are apart.
  */
 export function mixLayers(
   deck: DeckChannels,
@@ -101,8 +113,13 @@ export function mixLayers(
   const out: Channels = [new Float32Array(frames), new Float32Array(frames)];
   const stemStart = startFrame - deck.stemsFromFrame;
   const layers: Array<[Channels | undefined, number, (sourceSec: number) => number]> = [
-    [deck.orig, startFrame, gains.rest],
-    [deck.vocals, stemStart, (sec) => gains.vocals(sec) - gains.rest(sec)],
+    [deck.orig, startFrame - (deck.origFromFrame ?? 0), gains.rest],
+    [
+      deck.vocals,
+      stemStart,
+      deck.voice ? (sec) => -gains.rest(sec) : (sec) => gains.vocals(sec) - gains.rest(sec),
+    ],
+    [deck.voice?.channels, startFrame - (deck.voice?.fromFrame ?? 0), gains.vocals],
     [deck.drums, stemStart, (sec) => gains.drums(sec) - gains.rest(sec)],
   ];
   for (const [source, offset, gain] of layers) {
@@ -112,6 +129,69 @@ export function mixLayers(
       addLayer(target, source[channel], offset, perFrame);
   }
   return out;
+}
+
+const LOOP_JOIN_SEC = 0.01;
+
+/**
+ * The loop in frames, and which side of it repeats: an outgoing track repeats the loop after its end, an
+ * incoming one before its start.
+ */
+export type LoopFrames = { start: number; end: number; repeats: "after" | "before" };
+
+/**
+ * Copies [startFrame, startFrame + frames) of a track whose loop repeats. `source[0]` is track frame
+ * `sourceFrom`. Each join fades over the frames before it, so the first beat of a pass keeps its attack.
+ */
+export function unrollLoop(
+  source: Float32Array,
+  sourceFrom: number,
+  startFrame: number,
+  frames: number,
+  { start, end, repeats }: LoopFrames,
+  joinFrames: number,
+): Float32Array<ArrayBuffer> {
+  const length = end - start;
+  const out = new Float32Array(frames);
+  /** How far the pass that plays at `frame` lies behind the track itself. */
+  const shiftAt = (frame: number) => {
+    const linear = repeats === "after" ? frame < end : frame >= start;
+    return linear ? 0 : Math.floor((frame - start) / length) * length;
+  };
+  const sample = (frame: number) => source[frame - sourceFrom] ?? 0;
+  for (let i = 0; i < frames;) {
+    const frame = startFrame + i;
+    const shift = shiftAt(frame);
+    const passEnd = start + (Math.floor((frame - start) / length) + 1) * length;
+    const nextShift = shiftAt(passEnd);
+    const until = Math.min(frames, passEnd - startFrame);
+    for (; i < until; i++) {
+      const at = startFrame + i;
+      const fade = nextShift === shift ? 0 : 1 - (passEnd - at) / joinFrames;
+      const value = sample(at - shift);
+      out[i] = fade > 0 ? value + (sample(at - nextShift) - value) * fade : value;
+    }
+  }
+  return out;
+}
+
+export function loopDeck(
+  deck: DeckChannels,
+  startFrame: number,
+  frames: number,
+  loop: LoopFrames,
+  joinFrames: number,
+): DeckChannels {
+  const unroll = (channels: Channels, from: number) =>
+    channels.map((channel) => unrollLoop(channel, from, startFrame, frames, loop, joinFrames));
+  return {
+    orig: unroll(deck.orig, deck.origFromFrame ?? 0),
+    origFromFrame: startFrame,
+    vocals: deck.vocals && unroll(deck.vocals, deck.stemsFromFrame),
+    voice: deck.vocals && { channels: deck.vocals, fromFrame: deck.stemsFromFrame },
+    drums: deck.drums && unroll(deck.drums, deck.stemsFromFrame),
+    stemsFromFrame: startFrame,
+  };
 }
 
 /**
@@ -241,21 +321,22 @@ const stemsCover = (deck: DeckAudio, fromSec: number, toSec: number) =>
 SignalsmithStretch.moduleUrl = stretchWorkletUrl;
 
 /**
- * Stretches `input` (source time starting at `sourceStartSec`) along the recipe's rate steps and
- * returns `frames` of output that starts at the overlap.
+ * Stretches `input` (source time starting at `sourceStartSec`) so that it is at `startSec` when the overlap starts
+ * and then follows the rate steps, and returns `frames` of output from there on.
  */
 async function stretchLayers(
   input: Channels,
   sampleRate: number,
   sourceStartSec: number,
-  recipe: TransitionRecipe,
+  startSec: number,
+  rateSteps: RateSteps,
   frames: number,
 ) {
   const offline = new OfflineAudioContext(2, Math.ceil(PRE * sampleRate) + frames, sampleRate);
   const node = await SignalsmithStretch(offline);
   node.connect(offline.destination);
   await node.addBuffers(input);
-  const [first, ...later] = recipe.rateSteps;
+  const [first, ...later] = rateSteps;
   await node.schedule({ output: 0, input: 0, rate: first?.[1] ?? 1, active: true });
   // The node drops every segment at or after a new one's outputTime, so later steps are added
   // while the context is suspended at the step's own time.
@@ -264,7 +345,7 @@ async function stretchLayers(
     void offline.suspend(at / sampleRate).then(async () => {
       await node.schedule({
         output: PRE + wall,
-        input: incomingSourceTime(recipe, wall) - sourceStartSec,
+        input: sourceTime(startSec, rateSteps, wall) - sourceStartSec,
         rate,
       });
       await offline.resume();
@@ -275,45 +356,81 @@ async function stretchLayers(
   return channelsOf(rendered).map((channel) => channel.slice(start, start + frames));
 }
 
-function windowsFit(a: DeckAudio, b: DeckAudio, recipe: TransitionRecipe) {
-  return (
-    covers(a.buffer, recipe.outgoingStartSec, recipe.outgoingEndSec) &&
-    covers(b.buffer, recipe.incomingStartSec, recipe.incomingEndSec) &&
-    stemsCover(a, recipe.outgoingStartSec, recipe.outgoingEndSec) &&
-    stemsCover(b, recipe.incomingStartSec, recipe.incomingEndSec)
-  );
+function runFits(audio: DeckAudio, run: DeckRun) {
+  const [from, to] = playedWindow(run);
+  return covers(audio.buffer, from, to) && stemsCover(audio, from, to);
 }
 
-function outgoingLayers(a: DeckAudio, recipe: TransitionRecipe, rate: number, frames: number) {
-  const start = recipe.outgoingStartSec;
-  const at = (name: AutomationParam) => (s: number) => valueAt(recipe.automation[name], s - start);
-  return mixLayers(stemChannels(a, rate), rate, Math.round(start * rate), frames, {
-    rest: at("outgoing.rest"),
-    vocals: at("outgoing.vocals"),
-    drums: at("outgoing.drums"),
-  });
-}
+const isStretched = ({ rateSteps }: DeckRun) => rateSteps.some(([, rate]) => rate !== 1);
 
-async function incomingLayers(
-  b: DeckAudio,
+/** Plays one deck through the overlap: its layers, its repeats and its rate. */
+async function renderRun(
+  audio: DeckAudio,
   recipe: TransitionRecipe,
-  rate: number,
+  run: DeckRun,
+  sampleRate: number,
   frames: number,
+): Promise<Channels> {
+  const { deck, startSec, rateSteps, loop } = run;
+  const stretched = isStretched(run);
+  const fromSec = startSec - (stretched ? (rateSteps[0]?.[1] ?? 1) * PRE : 0);
+  const startFrame = Math.round(fromSec * sampleRate);
+  const layerFrames = Math.ceil((run.endSec + TAIL - fromSec) * sampleRate);
+  const at = (layer: "rest" | "vocals" | "drums") => (sourceSec: number) =>
+    valueAt(recipe.automation[`${deck}.${layer}`], wallTime(startSec, rateSteps, sourceSec));
+  let channels = stemChannels(audio, sampleRate);
+  if (loop) {
+    const frameLoop: LoopFrames = {
+      start: Math.round(loop.startSec * sampleRate),
+      end: Math.round(loop.endSec * sampleRate),
+      repeats: deck === "outgoing" ? "after" : "before",
+    };
+    const join = Math.round(LOOP_JOIN_SEC * sampleRate);
+    channels = loopDeck(channels, startFrame, layerFrames, frameLoop, join);
+  }
+  const layers = mixLayers(channels, sampleRate, startFrame, layerFrames, {
+    rest: at("rest"),
+    vocals: at("vocals"),
+    drums: at("drums"),
+  });
+  if (!stretched) return layers;
+  const out = await stretchLayers(layers, sampleRate, fromSec, startSec, rateSteps, frames);
+  for (const [k, [wall, rate]] of rateSteps.entries()) {
+    if (rate !== 1) continue;
+    const from = Math.round(wall * sampleRate);
+    const next = rateSteps[k + 1]?.[0];
+    const to = Math.min(frames, Math.round((next ?? Infinity) * sampleRate));
+    // The last part has to meet the track after the overlap on the exact sample.
+    const exactAt = next === undefined ? recipe.durationSec : wall;
+    const exactFrame = Math.round(sourceTime(startSec, rateSteps, exactAt) * sampleRate);
+    const offset = exactFrame - startFrame - Math.round(exactAt * sampleRate);
+    restoreOriginal(out, layers, offset, from, to, Math.round(SPLICE_SEC * sampleRate));
+  }
+  return out;
+}
+
+/**
+ * Puts the unstretched sound back into frames [from, to), where the track plays at its own speed. That
+ * keeps voices clean, and it makes the joins with the track before and after the overlap exact.
+ */
+export function restoreOriginal(
+  out: Channels,
+  original: Channels,
+  offset: number,
+  from: number,
+  to: number,
+  fadeFrames: number,
 ) {
-  const stretched = recipe.rateSteps.some(([, step]) => step !== 1);
-  const firstRate = recipe.rateSteps[0]?.[1] ?? 1;
-  const start = recipe.incomingStartSec - (stretched ? firstRate * PRE : 0);
-  const end = recipe.incomingEndSec + TAIL;
-  const at = (name: AutomationParam) => (s: number) =>
-    valueAt(recipe.automation[name], wallTimeForSource(recipe, s));
-  const layers = mixLayers(
-    stemChannels(b, rate),
-    rate,
-    Math.round(start * rate),
-    Math.ceil((end - start) * rate),
-    { rest: at("incoming.rest"), vocals: at("incoming.vocals"), drums: at("incoming.drums") },
-  );
-  return stretched ? stretchLayers(layers, rate, start, recipe, frames) : layers;
+  for (const [channel, target] of out.entries()) {
+    const source = original[channel];
+    for (let i = from; i < to; i++) {
+      const fadeIn = from === 0 ? 1 : (i - from) / fadeFrames;
+      const fadeOut = to === target.length ? 1 : (to - i) / fadeFrames;
+      const share = Math.min(1, fadeIn, fadeOut);
+      const stretched = target[i] ?? 0;
+      target[i] = stretched + ((source?.[i + offset] ?? 0) - stretched) * share;
+    }
+  }
 }
 
 /** Lets the page handle taps between two steps, and stops a render that nobody waits for any more. */
@@ -336,10 +453,10 @@ export async function renderTransition(
   const splice = Math.round(SPLICE_SEC * rate);
   const frames = overlap + splice;
   if (overlap <= 0 || a.buffer.sampleRate !== rate || b.buffer.sampleRate !== rate) return null;
-  if (!windowsFit(a, b, recipe)) return null;
+  if (!runFits(a, outgoingRun(recipe)) || !runFits(b, incomingRun(recipe))) return null;
 
   const out: Channels = [new Float32Array(frames), new Float32Array(frames)];
-  const outgoing = outgoingLayers(a, recipe, rate, frames);
+  const outgoing = await renderRun(a, recipe, outgoingRun(recipe), rate, frames);
   await breathe(signal);
   addBands(
     out,
@@ -350,7 +467,7 @@ export async function renderTransition(
     gainA,
   );
   await breathe(signal);
-  const incoming = await incomingLayers(b, recipe, rate, frames);
+  const incoming = await renderRun(b, recipe, incomingRun(recipe), rate, frames);
   await breathe(signal);
   addBands(
     out,
@@ -393,7 +510,10 @@ async function clickError(rateSteps: TransitionRecipe["rateSteps"]) {
     incomingEndSec: 0,
     durationSec,
     switchAtSec: durationSec / 2,
+    outgoingRateSteps: [[0, 1]],
     rateSteps,
+    outgoingLoop: null,
+    incomingLoop: null,
     usesStems: false,
     automation: {},
   };
@@ -410,7 +530,8 @@ async function clickError(rateSteps: TransitionRecipe["rateSteps"]) {
     input,
     sampleRate,
     sourceStart,
-    recipe,
+    startSec,
+    rateSteps,
     Math.round(durationSec * sampleRate),
   );
   if (!output) throw new Error("Stretch produced no output");

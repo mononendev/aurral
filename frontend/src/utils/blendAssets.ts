@@ -3,6 +3,7 @@ import {
   parseMixAnalysis,
   type MixAnalysis,
 } from "../../../lib/automix/analysis.ts";
+import type { Loop, RateSteps, TransitionRecipe } from "../../../lib/automix/automation.ts";
 import { apiFetch, buildAuthenticatedApiUrl, resolveApiPath } from "./api/core.ts";
 
 export type MixTrackRef = { albumId: string; trackId: string };
@@ -17,6 +18,40 @@ export type MixInfo = {
 
 /** Length of the cross-fade between the rendered overlap tail and the original incoming deck. */
 export const SPLICE_SEC = 0.02;
+
+/** One deck's part in an overlap, in the track's own time. */
+export type DeckRun = {
+  deck: "outgoing" | "incoming";
+  startSec: number;
+  endSec: number;
+  rateSteps: RateSteps;
+  /** An outgoing track repeats it past its end, an incoming one before its start. */
+  loop: Loop | null;
+};
+
+export const outgoingRun = (recipe: TransitionRecipe): DeckRun => ({
+  deck: "outgoing",
+  startSec: recipe.outgoingStartSec,
+  endSec: recipe.outgoingEndSec,
+  rateSteps: recipe.outgoingRateSteps,
+  loop: recipe.outgoingLoop,
+});
+
+export const incomingRun = (recipe: TransitionRecipe): DeckRun => ({
+  deck: "incoming",
+  startSec: recipe.incomingStartSec,
+  endSec: recipe.incomingEndSec,
+  rateSteps: recipe.rateSteps,
+  loop: recipe.incomingLoop,
+});
+
+/** The seconds of the track that the overlap must have. The voice next to a loop is extra. */
+export function playedWindow({ deck, startSec, endSec, loop }: DeckRun): [number, number] {
+  if (!loop) return [startSec, endSec];
+  return deck === "outgoing"
+    ? [Math.min(startSec, loop.startSec), Math.min(endSec, loop.endSec)]
+    : [loop.startSec, Math.max(endSec, loop.endSec)];
+}
 
 const PENDING_TTL_MS = 10 * 60 * 1000;
 const FAILED_TTL_MS = 60 * 1000;

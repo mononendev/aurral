@@ -6,6 +6,7 @@ import {
   difference,
   equalPowerRamp,
   incomingSourceTime,
+  sourceTime,
   valueAt,
   wallTimeForSource,
   type TransitionRecipe,
@@ -116,19 +117,19 @@ test("key clash without stems shortens the overlap to 16 beats", () => {
   assert.equal(recipe.durationSec, 16 * 0.5);
 });
 
-test("key clash with stems keeps a long overlap in which only one harmony sounds", () => {
+test("key clash with stems lets only one harmony sound at a time", () => {
   const recipe = planTransition({
     outgoing: track(analysis(120), true),
     incoming: track(analysis(120, { key: { camelot: "3B", confidence: 0.9 } }), true),
     nowSec: 0,
   });
   assert.equal(recipe.usesStems, true);
-  assert.equal(recipe.durationSec, 64 * 0.5);
-  const handoverSec = 0.25 * recipe.durationSec;
-  for (let t = 0; t <= 32; t += 1 / 64) {
+  const { switchAtSec, durationSec } = recipe;
+  for (let t = 0; t <= durationSec; t += 1 / 64) {
     const out = valueAt(recipe.automation["outgoing.rest"], t);
     const inn = valueAt(recipe.automation["incoming.rest"], t);
-    assert.ok(out < 0.01 || inn < 0.01 || Math.abs(t - handoverSec) <= 0.25, `harmony at ${t}`);
+    const swaps = t > switchAtSec - 0.51 && t < switchAtSec;
+    assert.ok(swaps || out < 0.01 || inn < 0.01, `harmony at ${t}`);
     const bass =
       out * valueAt(recipe.automation["outgoing.low"], t) +
       inn * valueAt(recipe.automation["incoming.low"], t);
@@ -155,14 +156,16 @@ function heard(recipe: TransitionRecipe) {
   const lastOut = times.findLast((t) => level("outgoing", t) > 0.99) ?? 0;
   const firstIn = times.find((t) => level("incoming", t) > 0.99) ?? recipe.durationSec;
   return {
-    outUntil: recipe.outgoingStartSec + lastOut,
+    outUntil: sourceTime(recipe.outgoingStartSec, recipe.outgoingRateSteps, lastOut),
     inFrom: incomingSourceTime(recipe, firstIn),
     together: (out: MixCurves, inn: MixCurves) =>
       times.filter(
         (t) =>
           level("outgoing", t) > 0.3 &&
           level("incoming", t) > 0.3 &&
-          (out.vocals[Math.floor((recipe.outgoingStartSec + t) * 2)] ?? 0) > 0.1 &&
+          (out.vocals[
+            Math.floor(sourceTime(recipe.outgoingStartSec, recipe.outgoingRateSteps, t) * 2)
+          ] ?? 0) > 0.1 &&
           (inn.vocals[Math.floor(incomingSourceTime(recipe, t) * 2)] ?? 0) > 0.1,
       ).length / 8,
   };
@@ -191,14 +194,100 @@ test("a breath is not the end of a line, and a quiet singer counts as one", () =
   const quiet = singing([10, 199]);
   quiet.vocals = quiet.vocals.map((level, hop) => (hop < 40 ? 0.6 : level * 0.6));
   for (const curves of [verse, quiet]) {
-    for (const hasStems of [true, false]) {
-      const recipe = planTransition({
+    const plan = (hasStems: boolean) =>
+      planTransition({
         outgoing: track(analysis(120, { curves }), hasStems),
         incoming: track(analysis(120, { curves: singing([0, 199]) }), hasStems),
         nowSec: 0,
       });
-      assert.equal(recipe.kind, "gapless");
+    assert.equal(plan(false).kind, "gapless");
+    assert.ok(heard(plan(true)).outUntil >= 198.5);
+  }
+});
+
+test("two songs that sing all the way through mix over loops of their backing", () => {
+  const curves = singing([0, 198]);
+  const recipe = planTransition({
+    outgoing: track(analysis(120, { curves }), true),
+    incoming: track(analysis(126, { curves }), true),
+    nowSec: 0,
+  });
+  assert.equal(recipe.kind, "blend");
+  const { outgoingLoop, incomingLoop, switchAtSec, durationSec } = recipe;
+  assert.ok(outgoingLoop && incomingLoop);
+  const { outUntil, inFrom, together } = heard(recipe);
+  assert.ok(outUntil >= 197.5, `outgoing voice until ${outUntil}`);
+  assert.ok(inFrom <= 0.1, `incoming voice from ${inFrom}`);
+  assert.equal(together(curves, curves), 0);
+  // Both loops are whole bars, and the incoming one ends where the song starts.
+  assert.ok(Math.abs(((outgoingLoop.endSec - outgoingLoop.startSec) / 2) % 1) < 1e-9);
+  assert.equal(incomingLoop.startSec, 0);
+  assert.ok(Math.abs(incomingSourceTime(recipe, switchAtSec)) < 1e-9);
+  assert.ok(Math.abs(incomingSourceTime(recipe, durationSec) - recipe.incomingEndSec) < 1e-9);
+});
+
+test("beats stay together while the tempo glides, also from single to double time", () => {
+  for (const [from, to, ratio] of [
+    [120, 126, 1],
+    [120, 140, 1],
+    [140, 120, 1],
+    [87, 170, 2],
+    [170, 87, 0.5],
+  ] as const) {
+    const recipe = planTransition({
+      outgoing: track(analysis(from), true),
+      incoming: track(analysis(to), true),
+      nowSec: 0,
+    });
+    assert.equal(recipe.kind, "blend", `${from} to ${to}`);
+    for (let t = 0; t <= recipe.durationSec; t += 0.25) {
+      const out = sourceTime(recipe.outgoingStartSec, recipe.outgoingRateSteps, t);
+      const beatsOut = ((out - recipe.outgoingStartSec) * from) / 60;
+      const beatsIn = ((incomingSourceTime(recipe, t) - recipe.incomingStartSec) * to) / 60;
+      assert.ok(Math.abs(beatsIn - ratio * beatsOut) < 1e-6, `${from} to ${to} at ${t}`);
     }
+    // The last words and the new song play at their own speed.
+    assert.equal(recipe.outgoingRateSteps[0]?.[1], 1);
+    assert.equal(recipe.rateSteps.at(-1)?.[1], 1);
+    assert.equal(recipe.rateSteps.at(-1)?.[0], recipe.switchAtSec);
+  }
+});
+
+test("words before the first beat are heard over the loop", () => {
+  const inn = analysis(120, { curves: singing([1, 150]) });
+  // The grid starts at 2 s, one bar after the singer.
+  const beats = inn.beats.map((beat) => beat + 2).filter((beat) => beat < inn.durationSec);
+  const recipe = planTransition({
+    outgoing: track(analysis(120, { curves: singing([10, 190]) }), true),
+    incoming: track(
+      { ...inn, beats, downbeats: beats.map((_, k) => k).filter((k) => k % 4 === 0) },
+      true,
+    ),
+    nowSec: 0,
+  });
+  assert.equal(recipe.kind, "blend");
+  assert.equal(recipe.incomingLoop?.startSec, 2);
+  assert.ok(heard(recipe).inFrom <= 1.1);
+});
+
+test("a break in the beat only matters where the mix is", () => {
+  const steady = analysis(120);
+  const shift = (from: number, by: number) => (beat: number, k: number) =>
+    k >= from ? beat + by : beat;
+  const withBreakAt = (k: number) => ({ ...steady, beats: steady.beats.map(shift(k, 0.2)) });
+  const plan = (outgoing: MixAnalysis, hasStems: boolean) =>
+    planTransition({
+      outgoing: track(outgoing, hasStems),
+      incoming: track(analysis(120), hasStems),
+      nowSec: 0,
+    });
+  for (const hasStems of [true, false]) {
+    assert.equal(plan({ ...withBreakAt(100), gridConfidence: 0.2 }, hasStems).kind, "blend");
+    const late = plan(withBreakAt(350), hasStems);
+    const broken = steady.beats[350] ?? 0;
+    const heardFrom = late.outgoingLoop?.startSec ?? late.outgoingStartSec;
+    const heardUntil = late.outgoingLoop?.endSec ?? late.outgoingEndSec;
+    assert.ok(heardUntil < broken || heardFrom >= broken, `${heardFrom} to ${heardUntil}`);
   }
 });
 
@@ -214,17 +303,19 @@ test("a song that sings from its first bar starts at full gain over the outro", 
   assert.ok(recipe.outgoingStartSec >= 170);
 });
 
-test("two songs without a gap in the singing play one after the other", () => {
+test("songs without a gap play one after the other without stems, or at far tempos", () => {
   const curves = singing([0, 200]);
-  for (const bpm of [120, 156]) {
-    for (const hasStems of [true, false]) {
-      const recipe = planTransition({
-        outgoing: track(analysis(120, { curves }), hasStems),
-        incoming: track(analysis(bpm, { curves }), hasStems),
-        nowSec: 0,
-      });
-      assert.equal(recipe.kind, "gapless");
-    }
+  for (const [bpm, hasStems] of [
+    [120, false],
+    [156, false],
+    [156, true],
+  ] as const) {
+    const recipe = planTransition({
+      outgoing: track(analysis(120, { curves }), hasStems),
+      incoming: track(analysis(bpm, { curves }), hasStems),
+      nowSec: 0,
+    });
+    assert.equal(recipe.kind, "gapless");
   }
 });
 

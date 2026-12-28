@@ -5,7 +5,14 @@ import {
   normalizeQueueTrack,
   type QueueEntry,
 } from "../../frontend/src/utils/audioQueue.ts";
-import { addBands, limitPeaks, mixLayers } from "../../frontend/src/utils/blendRender.ts";
+import {
+  addBands,
+  limitPeaks,
+  loopDeck,
+  mixLayers,
+  restoreOriginal,
+  unrollLoop,
+} from "../../frontend/src/utils/blendRender.ts";
 
 const entry = (id: number, patch: Partial<QueueEntry> = {}): QueueEntry => ({
   ...normalizeQueueTrack({
@@ -133,4 +140,46 @@ test("limitPeaks keeps a summed overlap under full scale without touching quiet 
   const before = quiet.map((channel) => channel.slice());
   limitPeaks(quiet, sampleRate);
   assert.deepEqual(quiet, before);
+});
+
+test("a loop repeats after the end or before the start, and the joins fade", () => {
+  const ramp = Float32Array.from({ length: 40 }, (_, k) => k);
+  const loop = { start: 10, end: 20 };
+  assert.deepEqual(
+    [...unrollLoop(ramp, 0, 16, 20, { ...loop, repeats: "after" }, 1)],
+    [16, 17, 18, 19, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 10, 11, 12, 13, 14, 15],
+  );
+  assert.deepEqual(
+    [...unrollLoop(ramp, 0, -3, 20, { ...loop, repeats: "before" }, 1)],
+    [17, 18, 19, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 10, 11, 12, 13, 14, 15, 16],
+  );
+  const joined = unrollLoop(ramp, 0, 10, 20, { ...loop, repeats: "after" }, 4);
+  assert.deepEqual([...joined.slice(6, 11)], [16, 14.5, 13, 11.5, 10]);
+});
+
+test("a loop repeats the backing but not the voice", () => {
+  const rate = 1;
+  const channels = (value: (k: number) => number) =>
+    [0, 1].map(() => Float32Array.from({ length: 30 }, (_, k) => value(k)));
+  const voice = (k: number) => (k >= 8 && k < 14 ? 100 : 0);
+  const deck = loopDeck(
+    { orig: channels((k) => k + voice(k)), vocals: channels(voice), stemsFromFrame: 0 },
+    0,
+    20,
+    { start: 6, end: 10, repeats: "after" },
+    0,
+  );
+  const [left] = mixLayers(deck, rate, 0, 20, { rest: () => 1, vocals: () => 1, drums: () => 1 });
+  const backing = (k: number) => (k < 10 ? k : 6 + ((k - 6) % 4));
+  assert.deepEqual(
+    [...(left ?? [])],
+    Array.from({ length: 20 }, (_, k) => backing(k) + voice(k)),
+  );
+});
+
+test("the original sound comes back where the speed is normal", () => {
+  const out = [new Float32Array(10), new Float32Array(10)];
+  const original = [0, 1].map(() => new Float32Array(20).fill(1));
+  restoreOriginal(out, original, 3, 0, 6, 2);
+  assert.deepEqual([...(out[0] ?? [])], [1, 1, 1, 1, 1, 0.5, 0, 0, 0, 0]);
 });

@@ -15,19 +15,37 @@ export type AutomationParam =
 /** [wallSecFromStart, linear gain 0..1], ascending in time. */
 export type Points = Array<[number, number]>;
 
+/** Piecewise-constant playback rate: [wallSec, rate]; the first entry starts at 0. */
+export type RateSteps = Array<[number, number]>;
+
+/** Bars of a track that repeat, in its own time. */
+export type Loop = { startSec: number; endSec: number };
+
+/** How far the voice is heard outside a loop: the last words, or the ones before the first beat. */
+export const MAX_WORDS_SEC = 8;
+
 export type TransitionRecipe = {
   kind: "blend" | "crossfade" | "gapless";
-  /** Outgoing source time at overlap start / end (outgoing always plays at rate 1). */
+  /**
+   * Outgoing source time at overlap start / end. With `outgoingLoop`, times past the loop's end are inside
+   * a repeat, so the end can lie past the track.
+   */
   outgoingStartSec: number;
   outgoingEndSec: number;
-  /** Incoming source time at overlap start / at overlap end (= where playback resumes). */
+  /**
+   * Incoming source time at overlap start / at overlap end (= where playback resumes). With `incomingLoop`,
+   * times before the loop's start are inside a repeat, so the start can be negative.
+   */
   incomingStartSec: number;
   incomingEndSec: number;
   durationSec: number;
   /** Wall time at which the current track flips to the incoming one. */
   switchAtSec: number;
-  /** Piecewise-constant incoming rate: [wallSec, rate]; first entry starts at 0. */
-  rateSteps: Array<[number, number]>;
+  outgoingRateSteps: RateSteps;
+  /** The incoming track's rate. */
+  rateSteps: RateSteps;
+  outgoingLoop: Loop | null;
+  incomingLoop: Loop | null;
   usesStems: boolean;
   /** Missing param = constant 1. */
   automation: Partial<Record<AutomationParam, Points>>;
@@ -61,26 +79,32 @@ export function equalPowerRamp(t0: number, t1: number, from: number, to: number)
   return points;
 }
 
-export function incomingSourceTime(recipe: TransitionRecipe, t: number): number {
-  const steps = recipe.rateSteps;
-  let source = recipe.incomingStartSec;
+/** Where a track that starts at `startSec` is after `wall` seconds. */
+export function sourceTime(startSec: number, steps: RateSteps, wall: number): number {
+  let source = startSec;
   for (const [k, [from, rate]] of steps.entries()) {
-    if (t <= from) break;
-    source += rate * (Math.min(t, steps[k + 1]?.[0] ?? Infinity) - from);
+    if (wall <= from) break;
+    source += rate * (Math.min(wall, steps[k + 1]?.[0] ?? Infinity) - from);
   }
   return source;
 }
 
-export function wallTimeForSource(recipe: TransitionRecipe, s: number): number {
-  const steps = recipe.rateSteps;
-  let source = recipe.incomingStartSec;
+/** The inverse of `sourceTime`. */
+export function wallTime(startSec: number, steps: RateSteps, sourceSec: number): number {
+  let source = startSec;
   for (const [k, [from, rate]] of steps.entries()) {
     const end = source + rate * ((steps[k + 1]?.[0] ?? Infinity) - from);
-    if (s <= end) return from + (s - source) / rate;
+    if (sourceSec <= end) return from + (sourceSec - source) / rate;
     source = end;
   }
   return 0;
 }
+
+export const incomingSourceTime = (recipe: TransitionRecipe, wall: number) =>
+  sourceTime(recipe.incomingStartSec, recipe.rateSteps, wall);
+
+export const wallTimeForSource = (recipe: TransitionRecipe, sourceSec: number) =>
+  wallTime(recipe.incomingStartSec, recipe.rateSteps, sourceSec);
 
 /** Piecewise-linear a − b over the union of both breakpoint sets. */
 export function difference(a: Points, b: Points): Points {
