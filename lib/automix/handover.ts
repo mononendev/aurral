@@ -141,14 +141,6 @@ function loopsOf(deck: Deck, starts: number[], beats: number): Bars[] {
   return loops;
 }
 
-/** True when a bar in [from, to] has neither music nor singing, so the song seems to be over. */
-function fallsSilent({ backing, voice }: Deck, from: number, to: number, bars: number): boolean {
-  const bar = (to - from) / bars;
-  return levelPerBar(backing, from, to, bars).some(
-    (level, k) => level < SILENT_BACKING && !voice.sings(from + k * bar, from + (k + 1) * bar),
-  );
-}
-
 /** The track up to the bar line after the last words, and then a loop of bars that were heard before. */
 function loopAfter(
   a: Deck,
@@ -165,7 +157,6 @@ function loopAfter(
   }
   const joinSec = beatAt(analysis, join);
   if (!a.steady(at, join) || joinSec > durationSec) return null;
-  if (fallsSilent(a, startSec, joinSec, (join - at) / BAR)) return null;
   const costAt = ({ endSec, cost }: Bars) => cost + COST.oldLoopSec * (joinSec - endSec);
   const [best] = loops
     .filter(
@@ -183,6 +174,8 @@ function loopAfter(
     beatSec: best.beatSec,
     cost:
       costAt(best) +
+      // A full loop after bars without backing sounds like the song starts again.
+      backingCost(a, startSec, joinSec, (join - at) / BAR) +
       COST.wordsOverLoopSec * voice.seconds(joinSec, voiceEndSec) +
       COST.lostEndSec * (durationSec - joinSec),
   };

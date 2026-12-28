@@ -290,6 +290,22 @@ test("a song that is over does not come back as a loop", () => {
   assert.ok(loop.joinSec <= 190, `joins at ${loop.joinSec}`);
 });
 
+test("a loop does not slam back in after the backing dropped away under the last words", () => {
+  // The backing drops at 188 s and the singer finishes alone at 190 s.
+  const curves = singing([10, 190]);
+  const energy = curves.energy.map((level, hop) => {
+    if (hop < 376) return level;
+    return hop < 380 ? 0.21 : 0.05;
+  });
+  const recipe = planTransition({
+    outgoing: track(analysis(120, { curves: { ...curves, energy } }), true),
+    incoming: track(analysis(120), true),
+    nowSec: 0,
+  });
+  const loop = recipe.outgoingLoop;
+  assert.ok(!loop || loop.joinSec <= 188, `joins at ${loop?.joinSec}`);
+});
+
 test("words before the first beat bring their own chords when the keys clash", () => {
   const inn = analysis(120, {
     curves: singing([1, 150]),
