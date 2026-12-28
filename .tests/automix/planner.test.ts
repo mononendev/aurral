@@ -270,14 +270,14 @@ test("words before the first beat are heard over the loop", () => {
   assert.ok(heard(recipe).inFrom <= 1.1);
 });
 
-test("a loop leaves out bars in which the music stops", () => {
-  const curves = singing([10, 180]);
-  // Only a quiet outro follows the last line, so the loop has to come from before it.
-  const quiet = (levels: number[]) => levels.map((level, hop) => (hop >= 360 ? 0.02 : level));
+test("a song that is over does not come back as a loop", () => {
+  // The music ends at 190 s with the last line, and a phrase would start in the silence at 192 s.
+  const curves = singing([10, 190]);
+  const ends = (levels: number[]) => levels.map((level, hop) => (hop >= 380 ? 0.02 : level));
   const recipe = planTransition({
     outgoing: track(
       analysis(120, {
-        curves: { ...curves, energy: quiet(curves.energy), drums: quiet(curves.drums) },
+        curves: { ...curves, energy: ends(curves.energy), drums: ends(curves.drums) },
       }),
       true,
     ),
@@ -285,8 +285,8 @@ test("a loop leaves out bars in which the music stops", () => {
     nowSec: 0,
   });
   const loop = recipe.outgoingLoop;
-  assert.ok(loop && loop.endSec <= 180, JSON.stringify(loop));
-  assert.ok(loop.joinSec <= 184);
+  assert.ok(loop && loop.endSec <= 190, JSON.stringify(loop));
+  assert.ok(loop.joinSec <= 190, `joins at ${loop.joinSec}`);
 });
 
 test("words before the first beat bring their own chords when the keys clash", () => {
