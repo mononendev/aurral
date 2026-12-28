@@ -83,6 +83,9 @@ const LEAK = 0.05;
 /** A bar with less than this share of its usual backing leaves a hole. */
 const SILENT_BACKING = 0.2;
 const EVEN_ENOUGH = 0.6;
+/** A song that got more than 6 dB quieter must not come back at full level as a loop. */
+const MIN_LEVEL_BEFORE = 0.5;
+const BEFORE_JOIN_SEC = 1;
 
 const levelPerBar = (level: Deck["backing"], from: number, to: number, bars: number) =>
   Array.from({ length: bars }, (_, k) => {
@@ -141,29 +144,27 @@ function loopsOf(deck: Deck, starts: number[], beats: number): Bars[] {
   return loops;
 }
 
-/** The track up to the bar line after the last words, and then a loop of bars that were heard before. */
-function loopAfter(
+/** The track up to beat `join`, and then a loop of bars that were heard before. */
+function loopFrom(
   a: Deck,
   at: number,
+  join: number,
   voiceEndSec: number,
-  quarter: number,
   loops: Bars[],
 ): Exit | null {
   const { analysis, durationSec, voice } = a;
   const startSec = beatAt(analysis, at);
-  let join = at + BAR;
-  while (join < at + quarter && beatAt(analysis, join) < voiceEndSec && a.steady(at, join + BAR)) {
-    join += BAR;
-  }
   const joinSec = beatAt(analysis, join);
   if (!a.steady(at, join) || joinSec > durationSec) return null;
+  const levelBefore = a.backing(joinSec - BEFORE_JOIN_SEC, joinSec);
   const costAt = ({ endSec, cost }: Bars) => cost + COST.oldLoopSec * (joinSec - endSec);
   const [best] = loops
     .filter(
       (bars) =>
         bars.endSec <= joinSec + MAX_BEAT_ERROR_SEC &&
         bars.startSec >= joinSec - MAX_LOOP_AGE_SEC &&
-        Math.abs(joinSec - startSec - (join - at) * bars.beatSec) <= MAX_BEAT_ERROR_SEC,
+        Math.abs(joinSec - startSec - (join - at) * bars.beatSec) <= MAX_BEAT_ERROR_SEC &&
+        levelBefore >= MIN_LEVEL_BEFORE * a.backing(bars.startSec, bars.endSec),
     )
     .sort((x, y) => costAt(x) - costAt(y));
   if (!best) return null;
@@ -174,11 +175,27 @@ function loopAfter(
     beatSec: best.beatSec,
     cost:
       costAt(best) +
-      // A full loop after bars without backing sounds like the song starts again.
       backingCost(a, startSec, joinSec, (join - at) / BAR) +
       COST.wordsOverLoopSec * voice.seconds(joinSec, voiceEndSec) +
       COST.lostEndSec * (durationSec - joinSec),
   };
+}
+
+/** The best bar line for the loop to start at, under the last words or right after them. */
+function loopAfter(
+  a: Deck,
+  at: number,
+  voiceEndSec: number,
+  quarter: number,
+  loops: Bars[],
+): Exit | null {
+  let best: Exit | null = null;
+  for (let join = at + BAR; join <= at + quarter; join += BAR) {
+    const exit = loopFrom(a, at, join, voiceEndSec, loops);
+    if (exit && (!best || exit.cost < best.cost)) best = exit;
+    if (beatAt(a.analysis, join) >= voiceEndSec) break;
+  }
+  return best;
 }
 
 /** The track as it goes on after the last words. */

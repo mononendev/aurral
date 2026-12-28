@@ -306,6 +306,22 @@ test("a loop does not slam back in after the backing dropped away under the last
   assert.ok(!loop || loop.joinSec <= 188, `joins at ${loop?.joinSec}`);
 });
 
+test("half a quiet bar before the loop is enough to refuse it", () => {
+  // The backing drops at 191 s, one second before the bar line at which the last line ends.
+  const curves = singing([10, 192]);
+  const energy = curves.energy.map((level, hop) => {
+    if (hop < 382) return level;
+    return hop < 384 ? 0.206 : 0.05;
+  });
+  const recipe = planTransition({
+    outgoing: track(analysis(120, { curves: { ...curves, energy } }), true),
+    incoming: track(analysis(120), true),
+    nowSec: 0,
+  });
+  const loop = recipe.outgoingLoop;
+  assert.ok(loop && loop.joinSec <= 191, `joins at ${loop?.joinSec}`);
+});
+
 test("words before the first beat bring their own chords when the keys clash", () => {
   const inn = analysis(120, {
     curves: singing([1, 150]),
