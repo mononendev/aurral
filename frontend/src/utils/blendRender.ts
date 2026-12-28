@@ -133,11 +133,13 @@ export function mixLayers(
 
 const LOOP_JOIN_SEC = 0.01;
 
-/**
- * The loop in frames, and which side of it repeats: an outgoing track repeats the loop after its end, an
- * incoming one before its start.
- */
-export type LoopFrames = { start: number; end: number; repeats: "after" | "before" };
+/** A loop in frames. The passes are on the side of `join` that `repeats` names. */
+export type LoopFrames = {
+  start: number;
+  end: number;
+  join: number;
+  repeats: "after" | "before";
+};
 
 /**
  * Copies [startFrame, startFrame + frames) of a track whose loop repeats. `source[0]` is track frame
@@ -148,21 +150,21 @@ export function unrollLoop(
   sourceFrom: number,
   startFrame: number,
   frames: number,
-  { start, end, repeats }: LoopFrames,
+  { start, end, join, repeats }: LoopFrames,
   joinFrames: number,
 ): Float32Array<ArrayBuffer> {
   const length = end - start;
   const out = new Float32Array(frames);
-  /** How far the pass that plays at `frame` lies behind the track itself. */
+  /** How far what plays at `frame` lies behind the track itself. */
   const shiftAt = (frame: number) => {
-    const linear = repeats === "after" ? frame < end : frame >= start;
-    return linear ? 0 : Math.floor((frame - start) / length) * length;
+    const linear = repeats === "after" ? frame < join : frame >= join;
+    return linear ? 0 : join - start + Math.floor((frame - join) / length) * length;
   };
   const sample = (frame: number) => source[frame - sourceFrom] ?? 0;
   for (let i = 0; i < frames;) {
     const frame = startFrame + i;
     const shift = shiftAt(frame);
-    const passEnd = start + (Math.floor((frame - start) / length) + 1) * length;
+    const passEnd = join + (Math.floor((frame - join) / length) + 1) * length;
     const nextShift = shiftAt(passEnd);
     const until = Math.min(frames, passEnd - startFrame);
     for (; i < until; i++) {
@@ -383,6 +385,7 @@ async function renderRun(
     const frameLoop: LoopFrames = {
       start: Math.round(loop.startSec * sampleRate),
       end: Math.round(loop.endSec * sampleRate),
+      join: Math.round(loop.joinSec * sampleRate),
       repeats: deck === "outgoing" ? "after" : "before",
     };
     const join = Math.round(LOOP_JOIN_SEC * sampleRate);

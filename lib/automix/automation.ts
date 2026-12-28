@@ -18,8 +18,11 @@ export type Points = Array<[number, number]>;
 /** Piecewise-constant playback rate: [wallSec, rate]; the first entry starts at 0. */
 export type RateSteps = Array<[number, number]>;
 
-/** Bars of a track that repeat, in its own time. */
-export type Loop = { startSec: number; endSec: number };
+/**
+ * Bars of a track that repeat, in its own time. An outgoing track goes into the loop at `joinSec` and stays
+ * there. An incoming one goes round until `joinSec` and plays on from there.
+ */
+export type Loop = { startSec: number; endSec: number; joinSec: number };
 
 /** How far the voice is heard outside a loop: the last words, or the ones before the first beat. */
 export const MAX_WORDS_SEC = 8;
@@ -27,14 +30,14 @@ export const MAX_WORDS_SEC = 8;
 export type TransitionRecipe = {
   kind: "blend" | "crossfade" | "gapless";
   /**
-   * Outgoing source time at overlap start / end. With `outgoingLoop`, times past the loop's end are inside
-   * a repeat, so the end can lie past the track.
+   * Outgoing source time at overlap start / end. With `outgoingLoop`, times past its join are inside a
+   * repeat, so the end can lie past the track.
    */
   outgoingStartSec: number;
   outgoingEndSec: number;
   /**
    * Incoming source time at overlap start / at overlap end (= where playback resumes). With `incomingLoop`,
-   * times before the loop's start are inside a repeat, so the start can be negative.
+   * times before its join are inside a repeat, so the start can be negative.
    */
   incomingStartSec: number;
   incomingEndSec: number;

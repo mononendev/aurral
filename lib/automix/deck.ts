@@ -13,7 +13,7 @@ export type Deck = {
   drums: (from: number, to: number) => number;
   /** How full the music without the singer is in [from, to], against the whole track. 1 is typical. */
   backing: (from: number, to: number) => number;
-  /** True when beat `from` to beat `to` is an even pulse in bars of four. */
+  /** True when beat `from` to beat `to` is one tempo in bars of four. */
   steady: (from: number, to: number) => boolean;
 };
 
@@ -21,7 +21,9 @@ export type Deck = {
 export const beatAt = (analysis: MixAnalysis, index: number) => analysis.beats[index] ?? Number.NaN;
 
 const BEAT_CHANGE = 0.06;
-const BAR = 4;
+export const BAR = 4;
+/** Two kicks further apart than this sound like two. */
+export const MAX_BEAT_ERROR_SEC = 0.02;
 
 /**
  * Numbers the even stretches of the beat grid. A track with one odd break is fine everywhere else, so
@@ -42,6 +44,17 @@ function evenStretches({ beats, downbeats }: MixAnalysis): Int32Array {
     gap = next;
   }
   return stretches;
+}
+
+/** Whether the beats lie on the straight line that a mix takes them for. */
+function isStraight(beats: number[], from: number, to: number): boolean {
+  const start = beats[from] ?? 0;
+  const beatSec = ((beats[to] ?? 0) - start) / (to - from);
+  for (let k = from + 1; k < to; k++) {
+    const error = (beats[k] ?? 0) - start - (k - from) * beatSec;
+    if (Math.abs(error) > MAX_BEAT_ERROR_SEC) return false;
+  }
+  return true;
 }
 
 const median = (values: number[]) =>
@@ -66,7 +79,11 @@ export function createDeck({ durationSec }: TrackMix, analysis: MixAnalysis): De
     voice: createVoice(curves),
     drums: mean(curves?.drums ?? []),
     backing: (from, to) => (typical > 0 ? backing(from, to) / typical : 1),
-    steady: (from, to) => from >= 0 && to < stretches.length && stretches[from] === stretches[to],
+    steady: (from, to) =>
+      from >= 0 &&
+      to < stretches.length &&
+      stretches[from] === stretches[to] &&
+      isStraight(analysis.beats, from, to),
   };
 }
 

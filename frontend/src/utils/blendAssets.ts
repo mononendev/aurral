@@ -25,7 +25,6 @@ export type DeckRun = {
   startSec: number;
   endSec: number;
   rateSteps: RateSteps;
-  /** An outgoing track repeats it past its end, an incoming one before its start. */
   loop: Loop | null;
 };
 
@@ -48,9 +47,8 @@ export const incomingRun = (recipe: TransitionRecipe): DeckRun => ({
 /** The seconds of the track that the overlap must have. The voice next to a loop is extra. */
 export function playedWindow({ deck, startSec, endSec, loop }: DeckRun): [number, number] {
   if (!loop) return [startSec, endSec];
-  return deck === "outgoing"
-    ? [Math.min(startSec, loop.startSec), Math.min(endSec, loop.endSec)]
-    : [loop.startSec, Math.max(endSec, loop.endSec)];
+  const [from, to] = deck === "outgoing" ? [startSec, loop.joinSec] : [loop.joinSec, endSec];
+  return [Math.min(from, loop.startSec), Math.max(to, loop.endSec)];
 }
 
 const PENDING_TTL_MS = 10 * 60 * 1000;

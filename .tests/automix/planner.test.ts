@@ -270,6 +270,46 @@ test("words before the first beat are heard over the loop", () => {
   assert.ok(heard(recipe).inFrom <= 1.1);
 });
 
+test("a loop leaves out bars in which the music stops", () => {
+  const curves = singing([10, 180]);
+  // Only a quiet outro follows the last line, so the loop has to come from before it.
+  const quiet = (levels: number[]) => levels.map((level, hop) => (hop >= 360 ? 0.02 : level));
+  const recipe = planTransition({
+    outgoing: track(
+      analysis(120, {
+        curves: { ...curves, energy: quiet(curves.energy), drums: quiet(curves.drums) },
+      }),
+      true,
+    ),
+    incoming: track(analysis(120), true),
+    nowSec: 0,
+  });
+  const loop = recipe.outgoingLoop;
+  assert.ok(loop && loop.endSec <= 180, JSON.stringify(loop));
+  assert.ok(loop.joinSec <= 184);
+});
+
+test("words before the first beat bring their own chords when the keys clash", () => {
+  const inn = analysis(120, {
+    curves: singing([1, 150]),
+    key: { camelot: "3B", confidence: 0.9 },
+  });
+  const beats = inn.beats.map((beat) => beat + 2).filter((beat) => beat < inn.durationSec);
+  const recipe = planTransition({
+    outgoing: track(analysis(120), true),
+    incoming: track(
+      { ...inn, beats, downbeats: beats.map((_, k) => k).filter((k) => k % 4 === 0) },
+      true,
+    ),
+    nowSec: 0,
+  });
+  assert.equal(recipe.kind, "blend");
+  for (let t = 0; t < recipe.durationSec; t += 1 / 32) {
+    if (valueAt(recipe.automation["incoming.vocals"], t) < 0.01) continue;
+    assert.ok(valueAt(recipe.automation["outgoing.rest"], t) < 0.01, `old chords at ${t}`);
+  }
+});
+
 test("a break in the beat only matters where the mix is", () => {
   const steady = analysis(120);
   const shift = (from: number, by: number) => (beat: number, k: number) =>

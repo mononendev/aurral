@@ -144,14 +144,19 @@ test("limitPeaks keeps a summed overlap under full scale without touching quiet 
 
 test("a loop repeats after the end or before the start, and the joins fade", () => {
   const ramp = Float32Array.from({ length: 40 }, (_, k) => k);
-  const loop = { start: 10, end: 20 };
+  const loop = { start: 10, end: 20, join: 20 };
   assert.deepEqual(
     [...unrollLoop(ramp, 0, 16, 20, { ...loop, repeats: "after" }, 1)],
     [16, 17, 18, 19, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 10, 11, 12, 13, 14, 15],
   );
   assert.deepEqual(
-    [...unrollLoop(ramp, 0, -3, 20, { ...loop, repeats: "before" }, 1)],
+    [...unrollLoop(ramp, 0, -3, 20, { ...loop, join: 10, repeats: "before" }, 1)],
     [17, 18, 19, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 10, 11, 12, 13, 14, 15, 16],
+  );
+  // An older loop: the track goes on to 16, then repeats 2 to 6.
+  assert.deepEqual(
+    [...unrollLoop(ramp, 0, 13, 10, { start: 2, end: 6, join: 16, repeats: "after" }, 1)],
+    [13, 14, 15, 2, 3, 4, 5, 2, 3, 4],
   );
   const joined = unrollLoop(ramp, 0, 10, 20, { ...loop, repeats: "after" }, 4);
   assert.deepEqual([...joined.slice(6, 11)], [16, 14.5, 13, 11.5, 10]);
@@ -166,7 +171,7 @@ test("a loop repeats the backing but not the voice", () => {
     { orig: channels((k) => k + voice(k)), vocals: channels(voice), stemsFromFrame: 0 },
     0,
     20,
-    { start: 6, end: 10, repeats: "after" },
+    { start: 6, end: 10, join: 10, repeats: "after" },
     0,
   );
   const [left] = mixLayers(deck, rate, 0, 20, { rest: () => 1, vocals: () => 1, drums: () => 1 });
